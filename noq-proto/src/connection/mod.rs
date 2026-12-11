@@ -234,6 +234,10 @@ pub struct Connection {
     receiving_ecn: bool,
     /// Number of packets authenticated
     total_authed_packets: u64,
+    /// The local basis of the receive timestamps reported to the peer
+    ///
+    /// See <https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-5.2>.
+    receive_timestamp_basis: Instant,
 
     //
     // ObservedAddr
@@ -413,6 +417,7 @@ impl Connection {
 
             receiving_ecn: false,
             total_authed_packets: 0,
+            receive_timestamp_basis: now,
 
             next_observed_addr_seq_no: 0u32.into(),
 
@@ -1675,6 +1680,7 @@ impl Connection {
                 // especially important with ack delay, since the peer might not
                 // have gotten any other ACK for the data earlier on.
                 let is_multipath_negotiated = self.is_multipath_negotiated();
+                let receive_timestamps_exponent = self.receive_timestamps_exponent();
                 for (path_id, pns) in self.spaces[space_id]
                     .number_spaces
                     .iter_mut()
@@ -1690,6 +1696,7 @@ impl Connection {
                         &mut builder,
                         &mut self.path_stats.get_mut(*path_id).frame_tx,
                         self.crypto_state.has_keys(space_id.encryption_level()),
+                        receive_timestamps_exponent,
                     );
                 }
 
@@ -2925,6 +2932,21 @@ impl Connection {
             && self.peer_params.initial_max_path_id.is_some()
     }
 
+    /// Whether both endpoints support QUIC receive timestamps
+    ///
+    /// If so, all ACK frames in 1-RTT packets carry receive timestamps, and PATH_ACK frames may
+    /// use the experimental variant with receive timestamps.
+    fn is_receive_timestamps_negotiated(&self) -> bool {
+        self.config.max_receive_timestamps_per_ack.is_some()
+            && self.peer_params.max_receive_timestamps_per_ack.is_some()
+    }
+
+    /// The exponent to encode receive timestamps for the peer with, if negotiated
+    fn receive_timestamps_exponent(&self) -> Option<u8> {
+        self.is_receive_timestamps_negotiated()
+            .then_some(self.peer_params.receive_timestamps_exponent.0 as u8)
+    }
+
     fn on_ack_received(
         &mut self,
         now: Instant,
@@ -2952,7 +2974,7 @@ impl Connection {
         now: Instant,
         space: SpaceId,
         path: PathId,
-        ack: frame::Ack,
+        mut ack: frame::Ack,
     ) -> Result<(), TransportError> {
         if !self.spaces[space].number_spaces.contains_key(&path) {
             if self.abandoned_paths.contains(&path) {
@@ -3016,6 +3038,11 @@ impl Connection {
             return Ok(());
         }
 
+        let mut receive_timestamps = ack.receive_timestamps.take().unwrap_or_default();
+        receive_timestamps.sort_unstable_by_key(|&(pn, _)| pn);
+        // The peer encoded the timestamps with the exponent we advertised
+        let receive_timestamp_unit = 1u64 << self.config.receive_timestamps_exponent;
+
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].for_path(path).take(packet) {
@@ -3044,7 +3071,12 @@ impl Connection {
                 // ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(path, packet);
 
-                self.on_packet_acked(now, path, packet, info);
+                let peer_received = receive_timestamps
+                    .binary_search_by_key(&packet, |&(pn, _)| pn)
+                    .ok()
+                    .and_then(|i| receive_timestamps[i].1.checked_mul(receive_timestamp_unit))
+                    .map(Duration::from_micros);
+                self.on_packet_acked(now, path, packet, info, peer_received);
             }
         }
 
@@ -3204,7 +3236,16 @@ impl Connection {
 
     // Not timing-aware, so it's safe to call this for inferred acks, such as arise from
     // high-latency handshakes
-    fn on_packet_acked(&mut self, now: Instant, path_id: PathId, pn: u64, info: SentPacket) {
+    //
+    // `peer_received` is the receive timestamp the peer reported for the packet, if any.
+    fn on_packet_acked(
+        &mut self,
+        now: Instant,
+        path_id: PathId,
+        pn: u64,
+        info: SentPacket,
+        peer_received: Option<Duration>,
+    ) {
         let path = self.path_data_mut(path_id);
         let app_limited = path.app_limited;
         path.remove_in_flight(&info);
@@ -3212,6 +3253,15 @@ impl Connection {
             // Only pass ACKs to the congestion controller if it belongs to this exact
             // generation of the path. Otherwise we might be feeding ACKs from the previous
             // 4-tuple into our congestion controller.
+            if let Some(peer_received) = peer_received {
+                path.congestion.on_ack_receive_timestamp(
+                    now,
+                    info.time_sent,
+                    peer_received,
+                    info.size.into(),
+                    pn,
+                );
+            }
             let rtt = path.rtt;
             path.congestion
                 .on_ack(now, info.time_sent, info.size.into(), pn, app_limited, &rtt);
@@ -4592,7 +4642,11 @@ impl Connection {
                 return Ok(());
             }
             StateType::Closed => {
-                for result in frame::Iter::new(packet.payload.freeze())? {
+                let receive_timestamps =
+                    packet.header.is_1rtt() && self.is_receive_timestamps_negotiated();
+                for result in frame::Iter::new(packet.payload.freeze())?
+                    .with_ack_receive_timestamps(receive_timestamps)
+                {
                     let frame = match result {
                         Ok(frame) => frame,
                         Err(err) => {
@@ -4667,7 +4721,7 @@ impl Connection {
 
                 let space = &mut self.spaces[SpaceId::Initial];
                 if let Some(info) = space.for_path(PathId::ZERO).take(0) {
-                    self.on_packet_acked(now, PathId::ZERO, 0, info);
+                    self.on_packet_acked(now, PathId::ZERO, 0, info, None);
                 };
 
                 self.discard_space(now, SpaceKind::Initial); // Make sure we clean up after
@@ -4982,7 +5036,8 @@ impl Connection {
         // if this packet triggers a path migration and includes a observed address frame, it's
         // stored here
         let mut migration_observed_addr = None;
-        for result in frame::Iter::new(payload)? {
+        let receive_timestamps = packet.header.is_1rtt() && self.is_receive_timestamps_negotiated();
+        for result in frame::Iter::new(payload)?.with_ack_receive_timestamps(receive_timestamps) {
             let frame = result?;
             qlog.frame(&frame);
             let span = match frame {
@@ -5058,6 +5113,11 @@ impl Connection {
                     if !self.is_multipath_negotiated() {
                         return Err(TransportError::PROTOCOL_VIOLATION(
                             "received PATH_ACK frame when multipath was not negotiated",
+                        ));
+                    }
+                    if ack.receive_timestamps.is_some() && !receive_timestamps {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "received PATH_ACK with receive timestamps when not negotiated",
                         ));
                     }
                     span.record("path", tracing::field::display(&ack.path_id));
@@ -5591,7 +5651,26 @@ impl Connection {
             }
         }
 
+        let receive_timestamps_limit = match self.is_receive_timestamps_negotiated() {
+            true => self
+                .peer_params
+                .max_receive_timestamps_per_ack
+                .map_or(0, |max| {
+                    usize::try_from(max.into_inner()).unwrap_or(usize::MAX)
+                }),
+            false => 0,
+        };
+        let receive_micros = now
+            .saturating_duration_since(self.receive_timestamp_basis)
+            .as_micros() as u64;
         let space = self.spaces[SpaceId::Data].for_path(path_id);
+        if ack_eliciting {
+            space.pending_acks.record_receive_timestamp(
+                number,
+                receive_micros,
+                receive_timestamps_limit,
+            );
+        }
         if space
             .pending_acks
             .packet_received(now, number, ack_eliciting, &space.dedup)
@@ -6138,6 +6217,7 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
     ) {
         let is_multipath_negotiated = self.is_multipath_negotiated();
+        let receive_timestamps_exponent = self.receive_timestamps_exponent();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
         let stats = &mut self.path_stats.get_mut(path_id).frame_tx;
@@ -6197,6 +6277,7 @@ impl Connection {
                     builder,
                     stats,
                     space_has_keys,
+                    receive_timestamps_exponent,
                 );
             }
         }
@@ -6653,6 +6734,7 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
         space_has_keys: bool,
+        receive_timestamps_exponent: Option<u8>,
     ) {
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space_has_keys, "tried to send ACK in 0-RTT");
@@ -6681,13 +6763,31 @@ impl Connection {
         let ack_delay_exp = TransportParameters::default().ack_delay_exponent;
         let delay = delay_micros >> ack_delay_exp.into_inner();
 
+        // Receive timestamps are only sent in 1-RTT packets
+        let receive_timestamps = receive_timestamps_exponent
+            .filter(|_| space_id == SpaceId::Data)
+            .map(|exponent| frame::ReceiveTimestampsEncoder {
+                received: pns.pending_acks.receive_timestamps(),
+                exponent,
+            });
+
         if is_multipath_negotiated && space_id == SpaceId::Data {
             if !ranges.is_empty() {
-                let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
+                let mut frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
+                // The experimental PATH_ACK variant is only worth its bytes with timestamps
+                if let Some(timestamps) =
+                    receive_timestamps.filter(|timestamps| !timestamps.received.is_empty())
+                {
+                    frame = frame.with_receive_timestamps(timestamps);
+                }
                 builder.write_frame(frame, stats);
             }
         } else {
-            builder.write_frame(frame::Ack::encoder(delay, ranges, ecn), stats);
+            let mut frame = frame::Ack::encoder(delay, ranges, ecn);
+            if let Some(timestamps) = receive_timestamps {
+                frame = frame.with_receive_timestamps(timestamps);
+            }
+            builder.write_frame(frame, stats);
         }
     }
 

@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, string::String};
+use alloc::{borrow::Cow, collections::VecDeque, string::String, vec::Vec};
 use core::{
     fmt::{self, Display},
     mem,
@@ -22,7 +22,7 @@ use crate::{
 use super::connection::qlog::ToQlog;
 
 #[cfg(test)]
-use alloc::{vec, vec::Vec};
+use alloc::vec;
 #[cfg(test)]
 use crate::varint::varint_u64;
 #[cfg(test)]
@@ -124,6 +124,15 @@ pub enum FrameType {
     PathsBlocked,
     #[assoc(to_u64 = 0x3e7c)]
     PathCidsBlocked,
+    // EXPERIMENTAL: PATH_ACK WITH RECEIVE TIMESTAMPS
+    //
+    // Not standardized: draft-smith-quic-receive-ts only extends the ACK frame. These
+    // provisional codepoints are noq-private, taken from the block of the draft's temporary
+    // transport parameter values, and only sent when receive timestamps are negotiated.
+    #[assoc(to_u64 = 0xff0a0b2)]
+    PathAckReceiveTimestamps,
+    #[assoc(to_u64 = 0xff0a0b3)]
+    PathAckEcnReceiveTimestamps,
     // IROH'S NAT TRAVERSAL
     #[assoc(to_u64 = 0x3d7f90)]
     AddIpv4Address,
@@ -997,6 +1006,8 @@ pub(crate) struct PathAck {
     pub delay: u64,
     pub ranges: ArrayRangeSet,
     pub ecn: Option<EcnCounts>,
+    /// Present iff this is an experimental PATH_ACK with receive timestamps
+    pub receive_timestamps: Option<ReceiveTimestamps>,
 }
 
 #[cfg(test)]
@@ -1018,6 +1029,7 @@ impl proptest::arbitrary::Arbitrary for PathAck {
                 delay,
                 ranges,
                 ecn,
+                receive_timestamps: None,
             })
             .boxed()
     }
@@ -1030,17 +1042,14 @@ impl PathAck {
             delay: self.delay,
             ranges: self.ranges,
             ecn: self.ecn,
+            receive_timestamps: self.receive_timestamps,
         };
 
         (ack, self.path_id)
     }
 
     fn get_type(&self) -> FrameType {
-        if self.ecn.is_some() {
-            FrameType::PathAckEcn
-        } else {
-            FrameType::PathAck
-        }
+        path_ack_type(self.ecn.is_some(), self.receive_timestamps.is_some())
     }
 
     pub(crate) fn encoder<'a>(
@@ -1054,7 +1063,17 @@ impl PathAck {
             delay,
             ranges,
             ecn,
+            receive_timestamps: None,
         }
+    }
+}
+
+const fn path_ack_type(ecn: bool, receive_timestamps: bool) -> FrameType {
+    match (ecn, receive_timestamps) {
+        (false, false) => FrameType::PathAck,
+        (true, false) => FrameType::PathAckEcn,
+        (false, true) => FrameType::PathAckReceiveTimestamps,
+        (true, true) => FrameType::PathAckEcnReceiveTimestamps,
     }
 }
 
@@ -1065,22 +1084,28 @@ pub(crate) struct PathAckEncoder<'a> {
     pub(super) delay: u64,
     pub(super) ranges: &'a ArrayRangeSet,
     pub(super) ecn: Option<&'a EcnCounts>,
+    pub(super) receive_timestamps: Option<ReceiveTimestampsEncoder<'a>>,
 }
 
 impl<'a> PathAckEncoder<'a> {
     const fn get_type(&self) -> FrameType {
-        match self.ecn.is_some() {
-            true => FrameType::PathAckEcn,
-            false => FrameType::PathAck,
-        }
+        path_ack_type(self.ecn.is_some(), self.receive_timestamps.is_some())
+    }
+
+    /// Sends this as the experimental PATH_ACK variant carrying receive timestamps
+    pub(crate) fn with_receive_timestamps(
+        mut self,
+        timestamps: ReceiveTimestampsEncoder<'a>,
+    ) -> Self {
+        self.receive_timestamps = Some(timestamps);
+        self
     }
 }
 
 impl<'a> Encodable for PathAckEncoder<'a> {
     /// Encode [`Self`] into the given buffer
     ///
-    /// The [`FrameType`] will be either [`FrameType::PathAckEcn`] or [`FrameType::PathAck`]
-    /// depending on whether [`EcnCounts`] are provided.
+    /// The [`FrameType`] depends on whether [`EcnCounts`] and receive timestamps are provided.
     ///
     /// PANICS: if `ranges` is empty.
     fn encode<W: BufMut>(&self, buf: &mut W) {
@@ -1089,34 +1114,40 @@ impl<'a> Encodable for PathAckEncoder<'a> {
             delay,
             ranges,
             ecn,
+            receive_timestamps,
         } = self;
-        let mut rest = ranges.iter().rev();
-        let first = rest
-            .next()
-            .expect("Caller has verified ranges is non empty");
-        let largest = first.end - 1;
-        let first_size = first.end - first.start;
-        let kind = match ecn.is_some() {
-            true => FrameType::PathAckEcn,
-            false => FrameType::PathAck,
-        };
-        buf.write(kind);
+        buf.write(self.get_type());
         buf.write(*path_id);
-        buf.write_var(largest);
-        buf.write_var(*delay);
-        buf.write_var(ranges.range_count() as u64 - 1);
-        buf.write_var(first_size - 1);
-        let mut prev = first.start;
-        for block in rest {
-            let size = block.end - block.start;
-            buf.write_var(prev - block.end - 1);
-            buf.write_var(size - 1);
-            prev = block.start;
-        }
+        let largest = encode_ack_ranges(*delay, ranges, buf);
         if let Some(x) = ecn {
             x.encode(buf)
         }
+        if let Some(x) = receive_timestamps {
+            x.encode(largest, buf);
+        }
     }
+}
+
+/// Writes the Largest Acknowledged, ACK Delay and ACK Ranges fields, returning the largest
+fn encode_ack_ranges<W: BufMut>(delay: u64, ranges: &ArrayRangeSet, buf: &mut W) -> u64 {
+    let mut rest = ranges.iter().rev();
+    let first = rest
+        .next()
+        .expect("Caller has verified ranges is non empty");
+    let largest = first.end - 1;
+    let first_size = first.end - first.start;
+    buf.write_var(largest);
+    buf.write_var(delay);
+    buf.write_var(ranges.range_count() as u64 - 1);
+    buf.write_var(first_size - 1);
+    let mut prev = first.start;
+    for block in rest {
+        let size = block.end - block.start;
+        buf.write_var(prev - block.end - 1);
+        buf.write_var(size - 1);
+        prev = block.start;
+    }
+    largest
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, derive_more::Display)]
@@ -1126,6 +1157,8 @@ pub(crate) struct Ack {
     pub delay: u64,
     pub ranges: ArrayRangeSet,
     pub ecn: Option<EcnCounts>,
+    /// Present iff receive timestamps were negotiated and this ACK was in a 1-RTT packet
+    pub receive_timestamps: Option<ReceiveTimestamps>,
 }
 
 #[cfg(test)]
@@ -1145,6 +1178,7 @@ impl proptest::arbitrary::Arbitrary for Ack {
                 delay,
                 ranges,
                 ecn,
+                receive_timestamps: None,
             })
             .boxed()
     }
@@ -1156,7 +1190,12 @@ impl Ack {
         ranges: &'a ArrayRangeSet,
         ecn: Option<&'a EcnCounts>,
     ) -> AckEncoder<'a> {
-        AckEncoder { delay, ranges, ecn }
+        AckEncoder {
+            delay,
+            ranges,
+            ecn,
+            receive_timestamps: None,
+        }
     }
 
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = Range<u64>> + '_ {
@@ -1178,6 +1217,7 @@ pub(crate) struct AckEncoder<'a> {
     pub(crate) delay: u64,
     pub(crate) ranges: &'a ArrayRangeSet,
     pub(crate) ecn: Option<&'a EcnCounts>,
+    pub(crate) receive_timestamps: Option<ReceiveTimestampsEncoder<'a>>,
 }
 
 impl<'a> AckEncoder<'a> {
@@ -1187,33 +1227,118 @@ impl<'a> AckEncoder<'a> {
             false => FrameType::Ack,
         }
     }
+
+    /// Appends the Receive Timestamps fields
+    ///
+    /// Must be used for every ACK frame in a 1-RTT packet once receive timestamps are
+    /// negotiated, and never otherwise.
+    pub(crate) fn with_receive_timestamps(
+        mut self,
+        timestamps: ReceiveTimestampsEncoder<'a>,
+    ) -> Self {
+        self.receive_timestamps = Some(timestamps);
+        self
+    }
 }
 
 impl<'a> Encodable for AckEncoder<'a> {
     fn encode<W: BufMut>(&self, buf: &mut W) {
-        let AckEncoder { delay, ranges, ecn } = self;
-        let mut rest = ranges.iter().rev();
-        let first = rest.next().unwrap();
-        let largest = first.end - 1;
-        let first_size = first.end - first.start;
-        let kind = match ecn.is_some() {
-            true => FrameType::AckEcn,
-            false => FrameType::Ack,
-        };
-        buf.write(kind);
-        buf.write_var(largest);
-        buf.write_var(*delay);
-        buf.write_var(ranges.range_count() as u64 - 1);
-        buf.write_var(first_size - 1);
-        let mut prev = first.start;
-        for block in rest {
-            let size = block.end - block.start;
-            buf.write_var(prev - block.end - 1);
-            buf.write_var(size - 1);
-            prev = block.start;
-        }
+        let AckEncoder {
+            delay,
+            ranges,
+            ecn,
+            receive_timestamps,
+        } = self;
+        buf.write(self.get_type());
+        let largest = encode_ack_ranges(*delay, ranges, buf);
         if let Some(x) = ecn {
             x.encode(buf)
+        }
+        if let Some(x) = receive_timestamps {
+            x.encode(largest, buf);
+        }
+    }
+}
+
+/// Receive timestamps decoded from an ACK frame, see [`ReceiveTimestampsEncoder`]
+///
+/// `(packet number, timestamp)` pairs in wire order, i.e. most recently received first. The
+/// timestamps are in units of 2^`receive_timestamps_exponent` microseconds, relative to the
+/// peer's receive timestamp basis.
+pub(crate) type ReceiveTimestamps = Vec<(u64, u64)>;
+
+/// Writes the Receive Timestamps fields of draft-smith-quic-receive-ts
+///
+/// See <https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-4>.
+pub(crate) struct ReceiveTimestampsEncoder<'a> {
+    /// `(packet number, microseconds since the receive timestamp basis)`, oldest first
+    pub(crate) received: &'a VecDeque<(u64, u64)>,
+    /// The peer's `receive_timestamps_exponent`
+    pub(crate) exponent: u8,
+}
+
+impl ReceiveTimestampsEncoder<'_> {
+    /// Encodes the most recently received packets first
+    ///
+    /// Receive timestamps are best effort: at most half of the buffer space remaining after the
+    /// fixed part of the ACK frame is used, so timestamps never crowd out other frames.
+    fn encode<W: BufMut>(&self, largest: u64, buf: &mut W) {
+        let budget = buf.remaining_mut() / 2;
+        // Timestamps must not increase along the wire order; clamp if the clock went backwards
+        let entries = || {
+            self.received
+                .iter()
+                .rev()
+                .filter(move |(pn, _)| *pn <= largest)
+                .scan(u64::MAX, |min, &(pn, micros)| {
+                    *min = (micros >> self.exponent).min(*min);
+                    Some((pn, *min))
+                })
+        };
+
+        // Find how many timestamps fit into the budget
+        let (mut count, mut ranges, mut body, mut range_len) = (0, 0, 0, 0);
+        let mut prev = None;
+        for (pn, timestamp) in entries() {
+            let delta = VarInt(prev.map_or(timestamp, |(_, t)| t - timestamp)).size();
+            let (cost, next_ranges, next_range_len) = match prev {
+                Some((prev_pn, _)) if prev_pn == pn + 1 => (
+                    delta + VarInt(range_len + 1).size() - VarInt(range_len).size(),
+                    ranges,
+                    range_len + 1,
+                ),
+                _ => (
+                    VarInt(largest - pn).size() + VarInt(1).size() + delta,
+                    ranges + 1,
+                    1,
+                ),
+            };
+            if VarInt(next_ranges).size() + body + cost > budget {
+                break;
+            }
+            (count, ranges, body, range_len) =
+                (count + 1, next_ranges, body + cost, next_range_len);
+            prev = Some((pn, timestamp));
+        }
+
+        buf.write_var(ranges);
+        let mut entries = entries().take(count);
+        let mut prev_timestamp = None;
+        while let Some((first_pn, mut timestamp)) = entries.next() {
+            let mut len = 1;
+            let mut lookahead = entries.clone();
+            while lookahead.next().is_some_and(|(pn, _)| pn + len == first_pn) {
+                len += 1;
+            }
+            buf.write_var(largest - first_pn);
+            buf.write_var(len);
+            for i in 0..len {
+                if i > 0 {
+                    timestamp = entries.next().expect("counted above").1;
+                }
+                buf.write_var(prev_timestamp.map_or(timestamp, |t: u64| t - timestamp));
+                prev_timestamp = Some(timestamp);
+            }
         }
     }
 }
@@ -1498,6 +1623,7 @@ impl Encodable for PathCidsBlocked {
 pub(crate) struct Iter {
     bytes: Bytes,
     last_ty: MaybeFrame,
+    ack_receive_timestamps: bool,
 }
 
 impl Iter {
@@ -1514,7 +1640,16 @@ impl Iter {
         Ok(Self {
             bytes: payload,
             last_ty: MaybeFrame::None,
+            ack_receive_timestamps: false,
         })
+    }
+
+    /// Whether ACK frames carry receive timestamps
+    ///
+    /// True for 1-RTT packets once receive timestamps are negotiated.
+    pub(crate) fn with_ack_receive_timestamps(mut self, enabled: bool) -> Self {
+        self.ack_receive_timestamps = enabled;
+        self
     }
 
     fn take_len(&mut self) -> Result<Bytes, UnexpectedEnd> {
@@ -1584,63 +1719,54 @@ impl Iter {
                     ty == FrameType::PathRetireConnectionId,
                 )?)
             }
-            FrameType::Ack => {
+            FrameType::Ack | FrameType::AckEcn => {
                 let largest = self.bytes.get_var()?;
                 let delay = self.bytes.get_var()?;
                 let ranges = read_ack_blocks(&mut self.bytes, largest)?;
-                Frame::Ack(Ack {
-                    delay,
-                    largest,
-                    ranges,
-                    ecn: None,
-                })
-            }
-            FrameType::AckEcn => {
-                let largest = self.bytes.get_var()?;
-                let delay = self.bytes.get_var()?;
-                let ranges = read_ack_blocks(&mut self.bytes, largest)?;
-                let ecn = Some(EcnCounts {
-                    ect0: self.bytes.get_var()?,
-                    ect1: self.bytes.get_var()?,
-                    ce: self.bytes.get_var()?,
-                });
-
+                let ecn = match ty {
+                    FrameType::AckEcn => Some(read_ecn_counts(&mut self.bytes)?),
+                    _ => None,
+                };
+                let receive_timestamps = match self.ack_receive_timestamps {
+                    true => Some(read_receive_timestamps(&mut self.bytes, largest)?),
+                    false => None,
+                };
                 Frame::Ack(Ack {
                     delay,
                     largest,
                     ranges,
                     ecn,
+                    receive_timestamps,
                 })
             }
-            FrameType::PathAck => {
+            FrameType::PathAck
+            | FrameType::PathAckEcn
+            | FrameType::PathAckReceiveTimestamps
+            | FrameType::PathAckEcnReceiveTimestamps => {
                 let path_id = self.bytes.get()?;
                 let largest = self.bytes.get_var()?;
                 let delay = self.bytes.get_var()?;
                 let ranges = read_ack_blocks(&mut self.bytes, largest)?;
-                Frame::PathAck(PathAck {
-                    path_id,
-                    delay,
-                    largest,
-                    ranges,
-                    ecn: None,
-                })
-            }
-            FrameType::PathAckEcn => {
-                let path_id = self.bytes.get()?;
-                let largest = self.bytes.get_var()?;
-                let delay = self.bytes.get_var()?;
-                let ranges = read_ack_blocks(&mut self.bytes, largest)?;
-                let ecn = Some(EcnCounts {
-                    ect0: self.bytes.get_var()?,
-                    ect1: self.bytes.get_var()?,
-                    ce: self.bytes.get_var()?,
-                });
+                let ecn = match ty {
+                    FrameType::PathAckEcn | FrameType::PathAckEcnReceiveTimestamps => {
+                        Some(read_ecn_counts(&mut self.bytes)?)
+                    }
+                    _ => None,
+                };
+                let receive_timestamps = match ty {
+                    FrameType::PathAckReceiveTimestamps
+                    | FrameType::PathAckEcnReceiveTimestamps => {
+                        Some(read_receive_timestamps(&mut self.bytes, largest)?)
+                    }
+                    _ => None,
+                };
                 Frame::PathAck(PathAck {
                     path_id,
                     delay,
                     largest,
                     ranges,
                     ecn,
+                    receive_timestamps,
                 })
             }
             FrameType::PathChallenge => Frame::PathChallenge(self.bytes.get()?),
@@ -1790,6 +1916,43 @@ fn read_ack_blocks(buf: &mut Bytes, mut largest: u64) -> Result<ArrayRangeSet, I
         }
     }
 
+    Ok(out)
+}
+
+fn read_ecn_counts(buf: &mut Bytes) -> Result<EcnCounts, IterErr> {
+    Ok(EcnCounts {
+        ect0: buf.get_var()?,
+        ect1: buf.get_var()?,
+        ce: buf.get_var()?,
+    })
+}
+
+/// Decodes the Receive Timestamps fields of an ACK frame
+///
+/// Ref <https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-4.1>
+fn read_receive_timestamps(buf: &mut Bytes, largest: u64) -> Result<ReceiveTimestamps, IterErr> {
+    let range_count = buf.get_var()?;
+    let mut out = Vec::new();
+    let mut timestamp = None;
+    // Every iteration consumes at least one byte, so the loops are bounded by the packet size
+    for _ in 0..range_count {
+        let mut pn = largest
+            .checked_sub(buf.get_var()?)
+            .ok_or(IterErr::Malformed)?;
+        let count = buf.get_var()?;
+        for i in 0..count {
+            if i > 0 {
+                pn = pn.checked_sub(1).ok_or(IterErr::Malformed)?;
+            }
+            let delta = buf.get_var()?;
+            let current = match timestamp {
+                None => delta,
+                Some(prev) => u64::checked_sub(prev, delta).ok_or(IterErr::Malformed)?,
+            };
+            timestamp = Some(current);
+            out.push((pn, current));
+        }
+    }
     Ok(out)
 }
 
@@ -2657,6 +2820,254 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    /// Receive times of the draft's examples, as `(packet number, microseconds)` in arrival order
+    ///
+    /// <https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-7>
+    fn draft_example_receive_times() -> VecDeque<(u64, u64)> {
+        let mut received = VecDeque::new();
+        received.extend([(87, 300), (88, 305), (89, 310), (90, 320), (91, 330)]);
+        received.extend([(96, 350), (97, 355), (98, 360), (99, 370), (100, 380)]);
+        received
+    }
+
+    fn draft_example_ranges() -> ArrayRangeSet {
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert(87..101);
+        ranges
+    }
+
+    fn encode_ack_with_receive_timestamps(
+        received: &VecDeque<(u64, u64)>,
+        exponent: u8,
+        buf: &mut impl BufMut,
+    ) {
+        let ranges = draft_example_ranges();
+        Ack::encoder(0, &ranges, None)
+            .with_receive_timestamps(ReceiveTimestampsEncoder { received, exponent })
+            .encode(buf);
+    }
+
+    #[track_caller]
+    fn frames_with_receive_timestamps(buf: Vec<u8>) -> Vec<Frame> {
+        Iter::new(Bytes::from(buf))
+            .unwrap()
+            .with_ack_receive_timestamps(true)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[track_caller]
+    fn decoded_receive_timestamps(frame: &Frame) -> &ReceiveTimestamps {
+        match frame {
+            Frame::Ack(ack) => ack.receive_timestamps.as_ref().unwrap(),
+            Frame::PathAck(ack) => ack.receive_timestamps.as_ref().unwrap(),
+            x => panic!("incorrect frame {x:?}"),
+        }
+    }
+
+    #[test]
+    fn ack_receive_timestamps_draft_examples() {
+        // First example: two timestamp ranges
+        let mut received = draft_example_receive_times();
+        let mut buf = Vec::new();
+        encode_ack_with_receive_timestamps(&received, 0, &mut buf);
+        let mut fixed = Vec::new();
+        Ack::encoder(0, &draft_example_ranges(), None).encode(&mut fixed);
+        assert_eq!(&buf[..fixed.len()], &fixed[..]);
+        #[rustfmt::skip]
+        let expected = [
+            2,
+            0, 5, 380, 10, 10, 5, 5,
+            9, 5, 20, 10, 10, 5, 5,
+        ];
+        let mut expected_buf = fixed.clone();
+        for value in expected {
+            expected_buf.write_var(value);
+        }
+        assert_eq!(buf, expected_buf);
+
+        let frames = frames_with_receive_timestamps(buf);
+        assert_eq!(frames.len(), 1);
+        let mut expected_decoded: Vec<_> = received.iter().copied().rev().collect();
+        assert_eq!(decoded_receive_timestamps(&frames[0]), &expected_decoded);
+
+        // Second example: packets 92 to 95 arrive late, and are reported first
+        received.extend([(92, 390), (93, 392), (94, 394), (95, 395)]);
+        let mut buf = Vec::new();
+        encode_ack_with_receive_timestamps(&received, 0, &mut buf);
+        #[rustfmt::skip]
+        let expected = [
+            3,
+            5, 4, 395, 1, 2, 2,
+            0, 5, 10, 10, 10, 5, 5,
+            9, 5, 20, 10, 10, 5, 5,
+        ];
+        let mut expected_buf = fixed;
+        for value in expected {
+            expected_buf.write_var(value);
+        }
+        assert_eq!(buf, expected_buf);
+
+        let frames = frames_with_receive_timestamps(buf);
+        expected_decoded = received.iter().copied().rev().collect();
+        assert_eq!(decoded_receive_timestamps(&frames[0]), &expected_decoded);
+    }
+
+    #[test]
+    fn ack_receive_timestamps_exponent() {
+        let mut received = VecDeque::new();
+        received.extend([(1, 1_000_007), (2, 1_000_015), (3, 9_999_999)]);
+        let mut ranges = ArrayRangeSet::new();
+        ranges.insert(1..4);
+        let mut buf = Vec::new();
+        Ack::encoder(0, &ranges, None)
+            .with_receive_timestamps(ReceiveTimestampsEncoder {
+                received: &received,
+                exponent: 3,
+            })
+            .encode(&mut buf);
+        let frames = frames_with_receive_timestamps(buf);
+        assert_eq!(
+            decoded_receive_timestamps(&frames[0]),
+            &vec![
+                (3, 9_999_999 >> 3),
+                (2, 1_000_015 >> 3),
+                (1, 1_000_007 >> 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn ack_receive_timestamps_edge_cases() {
+        let ranges = draft_example_ranges();
+
+        // Negotiated but nothing to report: an empty Receive Timestamps field
+        let received = VecDeque::new();
+        let mut buf = Vec::new();
+        Ack::encoder(0, &ranges, None)
+            .with_receive_timestamps(ReceiveTimestampsEncoder {
+                received: &received,
+                exponent: 0,
+            })
+            .encode(&mut buf);
+        assert_eq!(buf.last(), Some(&0));
+        let frames = frames_with_receive_timestamps(buf);
+        assert!(decoded_receive_timestamps(&frames[0]).is_empty());
+
+        // Packets above the largest acknowledged are not reported, a clock going backwards
+        // is clamped
+        let mut received = VecDeque::new();
+        received.extend([(87, 50), (88, 60), (101, 70), (89, 55)]);
+        let mut buf = Vec::new();
+        Ack::encoder(0, &ranges, None)
+            .with_receive_timestamps(ReceiveTimestampsEncoder {
+                received: &received,
+                exponent: 0,
+            })
+            .encode(&mut buf);
+        let frames = frames_with_receive_timestamps(buf);
+        assert_eq!(
+            decoded_receive_timestamps(&frames[0]),
+            &vec![(89, 55), (88, 55), (87, 50)]
+        );
+
+        // Truncated to half of the space left after the fixed part of the frame
+        let received = draft_example_receive_times();
+        let mut fixed = Vec::new();
+        Ack::encoder(0, &ranges, None).encode(&mut fixed);
+        let limit = fixed.len() + 2 * 8;
+        let mut buf = Vec::new();
+        encode_ack_with_receive_timestamps(&received, 0, &mut (&mut buf).limit(limit));
+        assert!(buf.len() <= fixed.len() + 8);
+        let frames = frames_with_receive_timestamps(buf);
+        // Range count, Delta Largest Acknowledged, Timestamp Delta Count, 380 (2 bytes), 10, 10, 5
+        assert_eq!(
+            decoded_receive_timestamps(&frames[0]),
+            &vec![(100, 380), (99, 370), (98, 360), (97, 355)]
+        );
+    }
+
+    #[test]
+    fn ack_receive_timestamps_malformed() {
+        #[track_caller]
+        fn decode(timestamps: &[u64]) -> Result<Frame, InvalidFrame> {
+            let mut buf = Vec::new();
+            Ack::encoder(0, &draft_example_ranges(), None).encode(&mut buf);
+            for &value in timestamps {
+                buf.write_var(value);
+            }
+            Iter::new(Bytes::from(buf))
+                .unwrap()
+                .with_ack_receive_timestamps(true)
+                .next()
+                .unwrap()
+        }
+
+        assert!(decode(&[1, 0, 2, 380, 10]).is_ok());
+        // Range starts above Largest Acknowledged
+        assert!(decode(&[1, 101, 1, 380]).is_err());
+        // Range extends below packet number 0
+        assert!(decode(&[1, 100, 2, 380, 10]).is_err());
+        // Timestamp before the basis
+        assert!(decode(&[1, 0, 2, 380, 381]).is_err());
+        // Truncated
+        assert!(decode(&[2, 0, 2, 380, 10]).is_err());
+        // Without negotiation the same bytes are a different, invalid frame
+        let mut buf = Vec::new();
+        encode_ack_with_receive_timestamps(&draft_example_receive_times(), 0, &mut buf);
+        assert!(
+            Iter::new(Bytes::from(buf))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn path_ack_receive_timestamps_coding() {
+        const ECN: EcnCounts = EcnCounts {
+            ect0: 42,
+            ect1: 24,
+            ce: 12,
+        };
+        const PATH_ID: PathId = PathId::MAX;
+        let ranges = draft_example_ranges();
+        let received = draft_example_receive_times();
+        for ecn in [None, Some(&ECN)] {
+            let mut buf = Vec::new();
+            let encoder = PathAck::encoder(PATH_ID, 42, &ranges, ecn).with_receive_timestamps(
+                ReceiveTimestampsEncoder {
+                    received: &received,
+                    exponent: 0,
+                },
+            );
+            let ty = encoder.get_type();
+            encoder.encode(&mut buf);
+            // The experimental frame types need no negotiation to be parsed
+            let frames = frames(buf);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].ty(), ty);
+            match &frames[0] {
+                Frame::PathAck(ack) => {
+                    assert_eq!(ack.path_id, PATH_ID);
+                    assert_eq!(ack.ranges, ranges);
+                    assert_eq!(ack.ecn.as_ref(), ecn);
+                }
+                x => panic!("incorrect frame {x:?}"),
+            }
+            let expected: Vec<_> = received.iter().copied().rev().collect();
+            assert_eq!(decoded_receive_timestamps(&frames[0]), &expected);
+        }
+        assert_eq!(
+            path_ack_type(false, true),
+            FrameType::PathAckReceiveTimestamps
+        );
+        assert_eq!(
+            path_ack_type(true, true),
+            FrameType::PathAckEcnReceiveTimestamps
+        );
     }
 
     /// Test that encoding and decoding [`ObservedAddr`] produces the same result.

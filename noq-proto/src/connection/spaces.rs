@@ -1164,6 +1164,11 @@ pub(super) struct PendingAcks {
     largest_ack_eliciting_packet: Option<u64>,
     /// The largest acknowledged packet number sent in an ACK frame
     largest_acked: Option<u64>,
+    /// Receive times of ack-eliciting packets not yet reported in an ACK frame, oldest first
+    ///
+    /// `(packet number, microseconds since the receive timestamp basis)`, only recorded when
+    /// receive timestamps are negotiated. Holds at most [`MAX_RECEIVE_TIMESTAMPS`] entries.
+    receive_timestamps: VecDeque<(u64, u64)>,
 }
 
 impl PendingAcks {
@@ -1179,6 +1184,7 @@ impl PendingAcks {
             largest_packet: Default::default(),
             largest_ack_eliciting_packet: Default::default(),
             largest_acked: Default::default(),
+            receive_timestamps: VecDeque::new(),
         }
     }
 
@@ -1314,6 +1320,27 @@ impl PendingAcks {
         self.non_ack_eliciting_since_last_ack_sent = 0;
         self.earliest_ack_eliciting_since_last_ack_sent = None;
         self.largest_acked = self.largest_ack_eliciting_packet;
+        // Each receive timestamp is reported at most once, best effort
+        self.receive_timestamps.clear();
+    }
+
+    /// Records the receive time of an ack-eliciting packet to report in the next ACK frame
+    ///
+    /// Keeps the `limit` most recent ones, at most [`MAX_RECEIVE_TIMESTAMPS`].
+    pub(super) fn record_receive_timestamp(&mut self, packet: u64, micros: u64, limit: usize) {
+        let limit = limit.min(MAX_RECEIVE_TIMESTAMPS);
+        if limit == 0 {
+            return;
+        }
+        if self.receive_timestamps.len() >= limit {
+            self.receive_timestamps.pop_front();
+        }
+        self.receive_timestamps.push_back((packet, micros));
+    }
+
+    /// Receive times not yet reported, oldest first
+    pub(super) fn receive_timestamps(&self) -> &VecDeque<(u64, u64)> {
+        &self.receive_timestamps
     }
 
     /// Insert one packet that needs to be acknowledged
@@ -1420,6 +1447,11 @@ impl PacketNumberFilter {
 
 /// Ensures we can always fit all our ACKs in a single minimum-MTU packet with room to spare
 const MAX_ACK_BLOCKS: usize = 64;
+
+/// Maximum number of receive timestamps kept per packet number space
+///
+/// Bounds memory regardless of the peer's `max_receive_timestamps_per_ack`.
+pub(super) const MAX_RECEIVE_TIMESTAMPS: usize = 64;
 
 #[cfg(test)]
 mod test {
@@ -1616,6 +1648,38 @@ mod test {
         acks.insert_one(2, t3);
         acks.packet_received(t3, 2, true, &dedup);
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn pending_acks_receive_timestamps_bounded() {
+        let mut acks = PendingAcks::new();
+
+        // Not negotiated or no timestamps wanted
+        acks.record_receive_timestamp(0, 0, 0);
+        assert!(acks.receive_timestamps().is_empty());
+
+        // The most recent ones are kept, up to the peer's limit
+        for pn in 0..10 {
+            acks.record_receive_timestamp(pn, pn * 10, 3);
+        }
+        assert_eq!(
+            acks.receive_timestamps()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            [(7, 70), (8, 80), (9, 90)]
+        );
+
+        // Reported timestamps are dropped
+        acks.acks_sent();
+        assert!(acks.receive_timestamps().is_empty());
+
+        // Memory is bounded no matter what the peer asks for
+        for pn in 0..10_000 {
+            acks.record_receive_timestamp(pn, pn, usize::MAX);
+        }
+        assert_eq!(acks.receive_timestamps().len(), MAX_RECEIVE_TIMESTAMPS);
+        assert_eq!(acks.receive_timestamps().back(), Some(&(9_999, 9_999)));
     }
 
     #[test]

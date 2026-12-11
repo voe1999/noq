@@ -62,6 +62,8 @@ macro_rules! apply_params {
             max_ack_delay(MaxAckDelay) = 25,
             /// Maximum number of connection IDs from the peer that an endpoint is willing to store
             active_connection_id_limit(ActiveConnectionIdLimit) = 2,
+            /// Exponent used to decode the timestamp deltas in ACK frames sent by the peer
+            receive_timestamps_exponent(ReceiveTimestampsExponent) = 0,
         }
     };
 }
@@ -120,6 +122,12 @@ macro_rules! make_struct {
             /// Multipath extension
             pub(crate) initial_max_path_id: Option<PathId>,
 
+            /// Maximum number of receive timestamps the endpoint wants in each ACK frame
+            ///
+            /// If a value is provided, it implies that the endpoint supports QUIC receive
+            /// timestamps, draft-smith-quic-receive-ts.
+            pub(crate) max_receive_timestamps_per_ack: Option<VarInt>,
+
             /// Nat traversal draft
             pub max_remote_nat_traversal_addresses: Option<NonZeroU8>,
         }
@@ -147,6 +155,7 @@ macro_rules! make_struct {
                     write_order: None,
                     address_discovery_role: address_discovery::Role::default(),
                     initial_max_path_id: None,
+                    max_receive_timestamps_per_ack: None,
                     max_remote_nat_traversal_addresses: None,
                 }
             }
@@ -197,6 +206,11 @@ impl TransportParameters {
             }),
             address_discovery_role: config.address_discovery_role,
             initial_max_path_id: config.get_initial_max_path_id(),
+            max_receive_timestamps_per_ack: config.max_receive_timestamps_per_ack,
+            receive_timestamps_exponent: match config.max_receive_timestamps_per_ack {
+                Some(_) => config.receive_timestamps_exponent.into(),
+                None => VarInt(0),
+            },
             max_remote_nat_traversal_addresses: config.max_remote_nat_traversal_addresses,
             ..Self::default()
         }
@@ -394,6 +408,13 @@ impl TransportParameters {
                         w.write_var(0);
                     }
                 }
+                TransportParameterId::MaxReceiveTimestampsPerAck => {
+                    if let Some(x) = self.max_receive_timestamps_per_ack {
+                        w.write_var(id as u64);
+                        w.write_var(x.size() as u64);
+                        w.write(x);
+                    }
+                }
                 TransportParameterId::MinAckDelayDraft07 => {
                     if let Some(x) = self.min_ack_delay {
                         w.write_var(id as u64);
@@ -519,6 +540,13 @@ impl TransportParameters {
                     _ => return Err(Error::Malformed),
                 },
                 TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
+                TransportParameterId::MaxReceiveTimestampsPerAck => {
+                    let value: VarInt = r.get()?;
+                    if len != value.size() || params.max_receive_timestamps_per_ack.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    params.max_receive_timestamps_per_ack = Some(value);
+                }
                 TransportParameterId::ObservedAddr => {
                     if !params.address_discovery_role.is_disabled() {
                         // duplicate parameter
@@ -582,6 +610,8 @@ impl TransportParameters {
 
         // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-4.26.1
         if params.ack_delay_exponent.0 > 20
+            // https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-5
+            || params.receive_timestamps_exponent.0 > 20
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-4.28.1
             || params.max_ack_delay.0 >= 1 << 14
             // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2-6.2.1
@@ -729,6 +759,10 @@ pub(crate) enum TransportParameterId {
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-multipath
     InitialMaxPathId = 0x3e,
 
+    // https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html#section-5
+    MaxReceiveTimestampsPerAck = 0xff0a002,
+    ReceiveTimestampsExponent = 0xff0a003,
+
     // inspired by https://www.ietf.org/archive/id/draft-seemann-quic-nat-traversal-02.html,
     // simplified to n0's own protocol.
     N0NatTraversal = 0x3d7f91120401,
@@ -736,7 +770,7 @@ pub(crate) enum TransportParameterId {
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 24] = [
+    const SUPPORTED: [Self; 26] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -760,6 +794,8 @@ impl TransportParameterId {
         Self::MinAckDelayDraft07,
         Self::ObservedAddr,
         Self::InitialMaxPathId,
+        Self::MaxReceiveTimestampsPerAck,
+        Self::ReceiveTimestampsExponent,
         Self::N0NatTraversal,
     ];
 }
@@ -802,6 +838,8 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
             id if Self::ObservedAddr == id => Self::ObservedAddr,
             id if Self::InitialMaxPathId == id => Self::InitialMaxPathId,
+            id if Self::MaxReceiveTimestampsPerAck == id => Self::MaxReceiveTimestampsPerAck,
+            id if Self::ReceiveTimestampsExponent == id => Self::ReceiveTimestampsExponent,
             id if Self::N0NatTraversal == id => Self::N0NatTraversal,
             _ => return Err(()),
         };

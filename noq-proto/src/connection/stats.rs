@@ -89,7 +89,9 @@ impl FrameStats {
             Padding => {}
             Ping => inc!(ping),
             Ack | AckEcn => inc!(acks),
-            PathAck | PathAckEcn => inc!(path_acks),
+            PathAck | PathAckEcn | PathAckReceiveTimestamps | PathAckEcnReceiveTimestamps => {
+                inc!(path_acks)
+            }
             ResetStream => inc!(reset_stream),
             StopSending => inc!(stop_sending),
             Crypto => inc!(crypto),

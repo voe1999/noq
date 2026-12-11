@@ -73,6 +73,9 @@ pub struct TransportConfig {
     pub(crate) max_remote_nat_traversal_addresses: Option<NonZeroU8>,
     pub(crate) server_handshake_migration: bool,
 
+    pub(crate) max_receive_timestamps_per_ack: Option<VarInt>,
+    pub(crate) receive_timestamps_exponent: u8,
+
     #[cfg(feature = "qlog")]
     pub(crate) qlog_factory: Option<Arc<dyn QlogFactory>>,
 }
@@ -509,6 +512,38 @@ impl TransportConfig {
         self
     }
 
+    /// Enables QUIC receive timestamps, draft-smith-quic-receive-ts
+    ///
+    /// When set, the endpoint advertises support for the extension and asks the peer to report
+    /// the receive times of up to `value` packets in each ACK frame, see
+    /// <https://www.ietf.org/archive/id/draft-smith-quic-receive-ts-03.html>. `Some(0)`
+    /// supports the extension without asking for any timestamps.
+    ///
+    /// The extension is only used if both endpoints enable it. The reported receive times are
+    /// passed to [`congestion::Controller::on_ack_receive_timestamp`]. On multipath connections
+    /// they are carried in an experimental, non-standard variant of the PATH_ACK frame.
+    ///
+    /// Each endpoint keeps at most 64 receive times per path, so larger values have the same
+    /// effect as 64.
+    ///
+    /// Defaults to `None`, which disables the extension.
+    pub fn max_receive_timestamps_per_ack(&mut self, value: Option<VarInt>) -> &mut Self {
+        self.max_receive_timestamps_per_ack = value;
+        self
+    }
+
+    /// Precision of the receive timestamps the peer reports, as an exponent of two microseconds
+    ///
+    /// The peer reports receive times in units of 2^`value` microseconds. Values above 20 are
+    /// clamped to 20. Only has an effect if
+    /// [`max_receive_timestamps_per_ack`](Self::max_receive_timestamps_per_ack) is set.
+    ///
+    /// Defaults to 0, i.e. microsecond precision.
+    pub fn receive_timestamps_exponent(&mut self, value: u8) -> &mut Self {
+        self.receive_timestamps_exponent = value.min(20);
+        self
+    }
+
     /// Configures qlog capturing by setting a [`QlogFactory`].
     ///
     /// This assigns a [`QlogFactory`] that produces qlog capture configurations for
@@ -629,6 +664,10 @@ impl Default for TransportConfig {
             max_remote_nat_traversal_addresses: None,
             server_handshake_migration: false,
 
+            // receive timestamps disabled by default
+            max_receive_timestamps_per_ack: None,
+            receive_timestamps_exponent: 0,
+
             #[cfg(feature = "qlog")]
             qlog_factory: None,
         }
@@ -672,6 +711,8 @@ impl fmt::Debug for TransportConfig {
             default_path_keep_alive_interval,
             max_remote_nat_traversal_addresses,
             server_handshake_migration,
+            max_receive_timestamps_per_ack,
+            receive_timestamps_exponent,
             #[cfg(feature = "qlog")]
             qlog_factory,
         } = self;
@@ -724,7 +765,12 @@ impl fmt::Debug for TransportConfig {
                 "max_remote_nat_traversal_addresses",
                 max_remote_nat_traversal_addresses,
             )
-            .field("server_handshake_migration", server_handshake_migration);
+            .field("server_handshake_migration", server_handshake_migration)
+            .field(
+                "max_receive_timestamps_per_ack",
+                max_receive_timestamps_per_ack,
+            )
+            .field("receive_timestamps_exponent", receive_timestamps_exponent);
         #[cfg(feature = "qlog")]
         s.field("qlog_factory", &qlog_factory.is_some());
 

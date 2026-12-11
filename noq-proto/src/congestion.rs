@@ -45,6 +45,36 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     ) {
     }
 
+    /// The peer reported when it received a newly acknowledged packet
+    ///
+    /// Only called when QUIC receive timestamps are negotiated, see
+    /// [`TransportConfig::max_receive_timestamps_per_ack`], and only for ack-eliciting packets
+    /// sent on the current generation of the path, i.e. for packets [`Self::on_ack`] is also
+    /// called for. It is called immediately before [`Self::on_ack`] for the same packet, so the
+    /// sample can already be used when handling that acknowledgement and in
+    /// [`Self::on_end_acks`]. Receive timestamps are best-effort: the peer may report them for
+    /// only some packets, or none at all.
+    ///
+    /// `peer_received` is when the peer received the packet, measured on the peer's clock from
+    /// an arbitrary but fixed basis, at the precision requested with
+    /// [`TransportConfig::receive_timestamps_exponent`]. It is not comparable to local
+    /// [`Instant`]s, but for a fixed local `start`, `peer_received - (sent - start)` is the
+    /// one-way delay of the packet plus a constant offset. Its changes are therefore changes of
+    /// the one-way delay towards the peer, unaffected by delays on the return path.
+    ///
+    /// [`TransportConfig::max_receive_timestamps_per_ack`]: crate::TransportConfig::max_receive_timestamps_per_ack
+    /// [`TransportConfig::receive_timestamps_exponent`]: crate::TransportConfig::receive_timestamps_exponent
+    #[allow(unused_variables)]
+    fn on_ack_receive_timestamp(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        peer_received: Duration,
+        bytes: u64,
+        pn: u64,
+    ) {
+    }
+
     /// Packets are acked in batches, all with the same `now` argument. This indicates one of those
     /// batches has completed.
     #[allow(unused_variables)]
