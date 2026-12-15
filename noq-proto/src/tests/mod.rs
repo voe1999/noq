@@ -3464,7 +3464,13 @@ fn packet_splitting_not_necessary_after_higher_mtu_discovered() {
 fn single_ack_eliciting_packet_triggers_ack_after_delay() {
     let _guard = subscribe();
     let mut pair = Pair::default_with_deterministic_pns();
-    let (client_ch, _) = pair.connect_with(client_config_with_deterministic_pns());
+    let mut client_config = client_config_with_deterministic_pns();
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .max_receive_timestamps_per_ack(None);
+    client_config.transport = Arc::new(transport);
+    let (client_ch, _) = pair.connect_with(client_config);
     pair.drive();
 
     let stats_after_connect = pair.client_conn_mut(client_ch).stats();

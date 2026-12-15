@@ -526,7 +526,7 @@ impl TransportConfig {
     /// Each endpoint keeps at most 64 receive times per path, so larger values have the same
     /// effect as 64.
     ///
-    /// Defaults to `None`, which disables the extension.
+    /// Defaults to 64. `None` disables the extension.
     pub fn max_receive_timestamps_per_ack(&mut self, value: Option<VarInt>) -> &mut Self {
         self.max_receive_timestamps_per_ack = value;
         self
@@ -664,8 +664,7 @@ impl Default for TransportConfig {
             max_remote_nat_traversal_addresses: None,
             server_handshake_migration: false,
 
-            // receive timestamps disabled by default
-            max_receive_timestamps_per_ack: None,
+            max_receive_timestamps_per_ack: Some(VarInt::from_u32(64)),
             receive_timestamps_exponent: 0,
 
             #[cfg(feature = "qlog")]
