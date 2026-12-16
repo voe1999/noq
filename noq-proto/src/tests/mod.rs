@@ -5139,6 +5139,110 @@ fn queued_datagrams_bypass_pacing_without_stream_frames() {
     );
 }
 
+/// A controller with a small window and no pacing limit, so only the window holds sends back.
+#[derive(Debug, Clone)]
+struct WindowOnlyController;
+
+impl Controller for WindowOnlyController {
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost: u64,
+    ) {
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        8 * 1200
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window: self.window(),
+            ssthresh: None,
+            pacing_rate: Some(1_000_000_000),
+            send_quantum: None,
+            bandwidth_estimate: None,
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.window()
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for WindowOnlyController {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Self)
+    }
+}
+
+/// With the congestion window full of bulk data, queued datagrams still leave in packets without
+/// STREAM frames, but run past the window by no more than two full packets.
+#[test]
+fn queued_datagrams_pass_a_full_window_within_two_packets() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport
+        .congestion_controller_factory(Arc::new(WindowOnlyController))
+        .max_receive_timestamps_per_ack(None);
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_cfg);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    pair.drive_client();
+
+    pair.server.capture_inbound_packets = true;
+    for _ in 0..6 {
+        pair.client_datagrams(client_ch)
+            .send(Bytes::from(vec![7; 1000]), false)
+            .unwrap();
+    }
+    pair.drive_client();
+    pair.drive_server();
+    let sent = frames_of_captured_packets(&mut pair);
+    let with_datagram: Vec<_> = sent
+        .iter()
+        .filter(|frames| {
+            frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Datagram(_)))
+        })
+        .collect();
+    assert!(
+        !with_datagram.is_empty(),
+        "a full window must not hold queued datagrams back"
+    );
+    assert!(
+        with_datagram.len() <= 3,
+        "{} datagram packets ran past the window",
+        with_datagram.len()
+    );
+    assert!(with_datagram.iter().all(|frames| {
+        frames
+            .iter()
+            .all(|frame| !matches!(frame, Frame::Stream(_)))
+    }));
+}
+
 /// A controller that never limits the window or the rate, but reports a small send quantum, so
 /// the quantum is the only thing that can bound an aggregate handed to the NIC.
 #[derive(Debug, Clone)]

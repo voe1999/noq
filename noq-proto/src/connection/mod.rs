@@ -260,12 +260,12 @@ pub struct Connection {
     local_cid_state: FxHashMap<PathId, CidState>,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
-    /// Whether the datagram being built left without waiting for the pacer
+    /// Whether the datagram being built runs past the congestion window or the pacer
     ///
-    /// Set when the pacer would hold back a 1-RTT packet while unreliable datagrams are queued.
-    /// Such a packet carries the datagrams but no STREAM frames, and its bytes are owed to the
-    /// pacer.
-    datagrams_bypass_pacing: bool,
+    /// Set when either would hold back a 1-RTT packet while unreliable datagrams are queued, by at
+    /// most [`DATAGRAM_BYPASS_ALLOWANCE_PACKETS`] full packets. Such a packet carries the
+    /// datagrams but no STREAM frames; it counts as in flight and its bytes are owed to the pacer.
+    datagrams_bypass_congestion_control: bool,
     /// Path level statistics.
     path_stats: PathStatsMap,
     /// Accumulated stats of all discarded paths.
@@ -437,7 +437,7 @@ impl Connection {
                 config.send_fairness,
             ),
             datagrams: DatagramState::default(),
-            datagrams_bypass_pacing: false,
+            datagrams_bypass_congestion_control: false,
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -1979,7 +1979,7 @@ impl Connection {
         can_send: &SendableFrames,
         now: Instant,
     ) -> PathBlocked {
-        self.datagrams_bypass_pacing = false;
+        self.datagrams_bypass_congestion_control = false;
 
         // Anti-amplification is only based on `total_sent`, which gets updated after
         // the transmit is sent. Therefore we pass the amount of bytes for datagrams
@@ -2000,30 +2000,43 @@ impl Connection {
         let bytes_to_send = transmit.segment_size() as u64;
         let need_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
 
+        let datagrams_may_bypass = space_id == SpaceId::Data
+            && !can_send.close
+            && !need_loss_probe
+            && !self.datagrams.outgoing.is_empty()
+            && self.crypto_state.has_keys(space_id.encryption_level());
+        let bypass_allowance =
+            DATAGRAM_BYPASS_ALLOWANCE_PACKETS * u64::from(self.path_data(path_id).current_mtu());
+
         if (can_send.other || can_send.space_specific) && !need_loss_probe && !can_send.close {
             let path = self.path_data(path_id);
-            if path.in_flight.bytes + bytes_to_send > path.congestion.window() {
-                trace!(
-                    ?space_id,
-                    %path_id,
-                    in_flight=%path.in_flight.bytes,
-                    congestion_window=%path.congestion.window(),
-                    "blocked by congestion control",
-                );
-                return PathBlocked::Congestion;
+            let window = path.congestion.window();
+            if path.in_flight.bytes + bytes_to_send > window {
+                if datagrams_may_bypass
+                    && path.in_flight.bytes + bytes_to_send <= window + bypass_allowance
+                {
+                    trace!(?space_id, %path_id, "datagrams bypass the congestion window");
+                    self.datagrams_bypass_congestion_control = true;
+                } else {
+                    trace!(
+                        ?space_id,
+                        %path_id,
+                        in_flight=%path.in_flight.bytes,
+                        congestion_window=%path.congestion.window(),
+                        "blocked by congestion control",
+                    );
+                    return PathBlocked::Congestion;
+                }
             }
         }
 
         // Pacing check.
         if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
-            if space_id == SpaceId::Data
-                && !can_send.close
-                && !need_loss_probe
-                && !self.datagrams.outgoing.is_empty()
-                && self.crypto_state.has_keys(space_id.encryption_level())
+            if datagrams_may_bypass
+                && self.path_data(path_id).pacing.debt() + bytes_to_send <= bypass_allowance
             {
                 trace!(?space_id, %path_id, ?delay, "datagrams bypass pacing");
-                self.datagrams_bypass_pacing = true;
+                self.datagrams_bypass_congestion_control = true;
                 return PathBlocked::No;
             }
             let resume_time = now + delay;
@@ -6734,7 +6747,7 @@ impl Connection {
         // STREAM
         if scheduling_info.can_send_data
             && space_id == SpaceId::Data
-            && !self.datagrams_bypass_pacing
+            && !self.datagrams_bypass_congestion_control
         {
             self.streams.write_stream_frames(
                 builder,
@@ -7530,6 +7543,9 @@ struct PathSchedulingInfo {
     may_send_close: bool,
     may_self_abandon: bool,
 }
+
+/// How many full packets a datagram-only packet may run past the congestion window or the pacer
+const DATAGRAM_BYPASS_ALLOWANCE_PACKETS: u64 = 2;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum PathBlocked {

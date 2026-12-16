@@ -77,6 +77,10 @@ impl Pacer {
         self.tokens = self.tokens.saturating_sub(packet_length);
     }
 
+    pub(super) fn debt(&self) -> u64 {
+        self.debt
+    }
+
     fn earn_tokens(&mut self, new_tokens: u64) {
         let repaid = new_tokens.min(self.debt);
         self.debt -= repaid;

@@ -326,7 +326,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                     .on_packet_sent(now, size, packet_number)
             }
             conn.set_loss_detection_timer(now, path_id);
-            if conn.datagrams_bypass_pacing {
+            if conn.datagrams_bypass_congestion_control {
                 conn.path_data_mut(path_id)
                     .pacing
                     .on_transmit_bypassing_pacing(size);
