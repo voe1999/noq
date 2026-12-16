@@ -5062,6 +5062,83 @@ fn cwnd_limited_is_not_reported_when_only_pacing_blocks() {
     );
 }
 
+fn frames_of_captured_packets(pair: &mut Pair) -> Vec<Vec<Frame>> {
+    pair.server
+        .captured_packets
+        .drain(..)
+        .map(|packet| {
+            frame::Iter::new(packet.into())
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+        .collect()
+}
+
+/// While the pacer holds a bulk transfer back, a queued unreliable datagram leaves at once, in a
+/// packet that carries no STREAM frames.
+#[test]
+fn queued_datagrams_bypass_pacing_without_stream_frames() {
+    let _guard = subscribe();
+    let mut transport = TransportConfig::default();
+    transport
+        .congestion_controller_factory(Arc::new(PacingOnlyConfig {
+            cwnd_limited_reports: Arc::new(AtomicU64::new(0)),
+        }))
+        .max_receive_timestamps_per_ack(None);
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_cfg);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    let start = pair.time;
+
+    pair.server.capture_inbound_packets = true;
+    pair.drive_client();
+    pair.drive_server();
+    let held_back = frames_of_captured_packets(&mut pair);
+    assert!(
+        held_back
+            .iter()
+            .flatten()
+            .all(|frame| !matches!(frame, Frame::Stream(_))),
+        "the pacer must hold the bulk transfer back"
+    );
+
+    pair.client_datagrams(client_ch)
+        .send(Bytes::from_static(b"input"), true)
+        .unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.time, start);
+    let sent = frames_of_captured_packets(&mut pair);
+    let with_datagram: Vec<_> = sent
+        .iter()
+        .filter(|frames| {
+            frames
+                .iter()
+                .any(|frame| matches!(frame, Frame::Datagram(_)))
+        })
+        .collect();
+    assert_eq!(with_datagram.len(), 1);
+    assert!(
+        with_datagram[0]
+            .iter()
+            .all(|frame| !matches!(frame, Frame::Stream(_)))
+    );
+    assert!(
+        sent.iter()
+            .flatten()
+            .all(|frame| !matches!(frame, Frame::Stream(_)))
+    );
+}
+
 /// A controller that never limits the window or the rate, but reports a small send quantum, so
 /// the quantum is the only thing that can bound an aggregate handed to the NIC.
 #[derive(Debug, Clone)]

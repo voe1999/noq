@@ -260,6 +260,12 @@ pub struct Connection {
     local_cid_state: FxHashMap<PathId, CidState>,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
+    /// Whether the datagram being built left without waiting for the pacer
+    ///
+    /// Set when the pacer would hold back a 1-RTT packet while unreliable datagrams are queued.
+    /// Such a packet carries the datagrams but no STREAM frames, and its bytes are owed to the
+    /// pacer.
+    datagrams_bypass_pacing: bool,
     /// Path level statistics.
     path_stats: PathStatsMap,
     /// Accumulated stats of all discarded paths.
@@ -431,6 +437,7 @@ impl Connection {
                 config.send_fairness,
             ),
             datagrams: DatagramState::default(),
+            datagrams_bypass_pacing: false,
             config,
             remote_cids: FxHashMap::from_iter([(PathId::ZERO, CidQueue::new(remote_cid))]),
             rng,
@@ -1972,6 +1979,8 @@ impl Connection {
         can_send: &SendableFrames,
         now: Instant,
     ) -> PathBlocked {
+        self.datagrams_bypass_pacing = false;
+
         // Anti-amplification is only based on `total_sent`, which gets updated after
         // the transmit is sent. Therefore we pass the amount of bytes for datagrams
         // that are already created, as well as 1 byte for starting another datagram. If
@@ -2007,6 +2016,16 @@ impl Connection {
 
         // Pacing check.
         if let Some(delay) = self.path_data_mut(path_id).pacing_delay(bytes_to_send, now) {
+            if space_id == SpaceId::Data
+                && !can_send.close
+                && !need_loss_probe
+                && !self.datagrams.outgoing.is_empty()
+                && self.crypto_state.has_keys(space_id.encryption_level())
+            {
+                trace!(?space_id, %path_id, ?delay, "datagrams bypass pacing");
+                self.datagrams_bypass_pacing = true;
+                return PathBlocked::No;
+            }
             let resume_time = now + delay;
             self.timers.set(
                 Timer::PerPath(path_id, PathTimer::Pacing),
@@ -6713,7 +6732,10 @@ impl Connection {
         }
 
         // STREAM
-        if scheduling_info.can_send_data && space_id == SpaceId::Data {
+        if scheduling_info.can_send_data
+            && space_id == SpaceId::Data
+            && !self.datagrams_bypass_pacing
+        {
             self.streams.write_stream_frames(
                 builder,
                 stats,

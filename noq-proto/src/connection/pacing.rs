@@ -19,6 +19,8 @@ pub(super) struct Pacer {
     /// Inputs [`Self::capacity`] was derived from, or `None` if it was derived from a pacing rate.
     last_window_inputs: Option<WindowInputs>,
     tokens: u64,
+    /// Bytes sent past the pacer that newly earned tokens repay before they can be spent
+    debt: u64,
     max_bytes_per_second: Option<u64>,
     prev: Instant,
 }
@@ -47,6 +49,7 @@ impl Pacer {
             capacity,
             last_window_inputs: Some(WindowInputs { window, mtu }),
             tokens: capacity,
+            debt: 0,
             max_bytes_per_second,
             prev: now,
         }
@@ -60,6 +63,27 @@ impl Pacer {
     /// Record that a packet has been transmitted.
     pub(super) fn on_transmit(&mut self, packet_length: u16) {
         self.tokens = self.tokens.saturating_sub(packet_length.into())
+    }
+
+    /// Record a packet that was sent without waiting for the pacer
+    ///
+    /// The bytes the bucket could not cover are owed and repaid from the next tokens earned, so
+    /// the long-run sending rate stays at the pacing rate.
+    pub(super) fn on_transmit_bypassing_pacing(&mut self, packet_length: u16) {
+        let packet_length = u64::from(packet_length);
+        self.debt = self
+            .debt
+            .saturating_add(packet_length.saturating_sub(self.tokens));
+        self.tokens = self.tokens.saturating_sub(packet_length);
+    }
+
+    fn earn_tokens(&mut self, new_tokens: u64) {
+        let repaid = new_tokens.min(self.debt);
+        self.debt -= repaid;
+        self.tokens = self
+            .tokens
+            .saturating_add(new_tokens - repaid)
+            .min(self.capacity);
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`.
@@ -131,7 +155,7 @@ impl Pacer {
 
         let elapsed_rtts = time_elapsed.as_secs_f64() / smoothed_rtt.as_secs_f64();
         let new_tokens = math::round(window as f64 * 1.25 * elapsed_rtts) as u64;
-        self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
+        self.earn_tokens(new_tokens);
 
         // In the unlikely event that we're getting polled faster than tokens are generated, ensure
         // that `elapsed_rtts` can grow until we make progress.
@@ -195,7 +219,7 @@ impl Pacer {
         // pay for a single byte is carried over rather than discarded. Without this, a slow
         // rate polled frequently would never accumulate anything.
         if new_tokens > 0 {
-            self.tokens = self.tokens.saturating_add(new_tokens).min(self.capacity);
+            self.earn_tokens(new_tokens);
             self.prev = now;
         }
 
@@ -386,6 +410,39 @@ mod tests {
             burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics).is_some(),
             "pacer never blocked while polled at a single instant, so the controller's \
              pacing rate is not being enforced"
+        );
+    }
+
+    #[test]
+    fn bytes_sent_past_the_pacer_are_repaid_before_tokens_are_spent() {
+        let now = Instant::now();
+        let mtu = 1200;
+        let rate = 125_000;
+        let mut pacer = Pacer::new(Duration::from_millis(50), 1_000_000, mtu, None, now);
+        let metrics = paced_metrics(1_000_000, rate, 2 * u64::from(mtu));
+        assert_eq!(pacer.delay(Duration::ZERO, 0, mtu, now, &metrics), None);
+        pacer.tokens = 0;
+        pacer.on_transmit_bypassing_pacing(mtu);
+        assert_eq!(pacer.debt, u64::from(mtu));
+
+        let one_packet = Duration::from_secs_f64(f64::from(mtu) / rate as f64);
+        let repaid_at = now + one_packet + Duration::from_millis(1);
+        assert!(
+            pacer
+                .delay(Duration::ZERO, mtu.into(), mtu, repaid_at, &metrics)
+                .is_some(),
+            "the first packet time only repays the bypass"
+        );
+        assert_eq!(pacer.debt, 0);
+        assert_eq!(
+            pacer.delay(
+                Duration::ZERO,
+                mtu.into(),
+                mtu,
+                repaid_at + one_packet,
+                &metrics
+            ),
+            None
         );
     }
 
