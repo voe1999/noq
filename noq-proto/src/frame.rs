@@ -2247,6 +2247,9 @@ pub(crate) struct AckFrequency {
 }
 
 impl AckFrequency {
+    /// The frame type and four fields, each a varint of at most 8 bytes
+    pub(crate) const SIZE_BOUND: usize = 5 * 8;
+
     const fn get_type(&self) -> FrameType {
         FrameType::AckFrequency
     }

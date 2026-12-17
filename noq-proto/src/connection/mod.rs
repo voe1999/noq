@@ -2085,6 +2085,7 @@ impl Connection {
         let pn = self.spaces[space_id].for_path(path_id).peek_tx_number();
         // A packet needs a few bytes of payload for header protection to sample it.
         let size = self.predict_1rtt_overhead(pn, path_id)
+            + self.unchecked_frames_size(now, path_id)
             + cmp::max(self.datagrams.outgoing.front_size()?, 4);
         if size >= transmit.segment_size() {
             return None;
@@ -6833,8 +6834,34 @@ impl Connection {
             );
         }
 
+        debug_assert!(
+            !pns.pending_acks.ranges().is_empty(),
+            "can not send empty ACK range"
+        );
+        if let Some(frame) = Self::ack_frame(
+            now,
+            receiving_ecn,
+            path_id,
+            space_id,
+            pns,
+            is_multipath_negotiated,
+            receive_timestamps_exponent,
+        ) {
+            builder.write_frame(frame, stats);
+        }
+    }
+
+    /// The ACK frame [`Self::populate_acks`] writes for `pns`, if any
+    fn ack_frame<'p>(
+        now: Instant,
+        receiving_ecn: bool,
+        path_id: PathId,
+        space_id: SpaceId,
+        pns: &'p PacketNumberSpace,
+        is_multipath_negotiated: bool,
+        receive_timestamps_exponent: Option<u8>,
+    ) -> Option<frame::EncodableFrame<'p>> {
         let ranges = pns.pending_acks.ranges();
-        debug_assert!(!ranges.is_empty(), "can not send empty ACK range");
         let ecn = if receiving_ecn {
             Some(&pns.ecn_counters)
         } else {
@@ -6855,23 +6882,72 @@ impl Connection {
             });
 
         if is_multipath_negotiated && space_id == SpaceId::Data {
-            if !ranges.is_empty() {
-                let mut frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
-                // The experimental PATH_ACK variant is only worth its bytes with timestamps
-                if let Some(timestamps) =
-                    receive_timestamps.filter(|timestamps| !timestamps.received.is_empty())
-                {
-                    frame = frame.with_receive_timestamps(timestamps);
-                }
-                builder.write_frame(frame, stats);
+            if ranges.is_empty() {
+                return None;
             }
+            let mut frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
+            // The experimental PATH_ACK variant is only worth its bytes with timestamps
+            if let Some(timestamps) =
+                receive_timestamps.filter(|timestamps| !timestamps.received.is_empty())
+            {
+                frame = frame.with_receive_timestamps(timestamps);
+            }
+            Some(frame.into())
         } else {
             let mut frame = frame::Ack::encoder(delay, ranges, ecn);
             if let Some(timestamps) = receive_timestamps {
                 frame = frame.with_receive_timestamps(timestamps);
             }
-            builder.write_frame(frame, stats);
+            Some(frame.into())
         }
+    }
+
+    /// Bytes of the frames [`Self::populate_packet`] writes into a 1-RTT packet on `path_id`
+    /// without checking that they fit: HANDSHAKE_DONE, PING, IMMEDIATE_ACK, ACK and
+    /// ACK_FREQUENCY
+    ///
+    /// Every ACK frame that could be due is encoded to measure it, so the result is never
+    /// below what the next packet's unchecked frames take.
+    fn unchecked_frames_size(&self, now: Instant, path_id: PathId) -> usize {
+        let space = &self.spaces[SpaceId::Data];
+        let mut size = 0;
+        if space.pending.handshake_done {
+            size += 1;
+        }
+        if let Some(pns) = space.number_spaces.get(&path_id) {
+            if pns.pending_ping {
+                size += 1;
+            }
+            if pns.pending_immediate_ack {
+                size += 1;
+            }
+        }
+        if space.pending.ack_frequency {
+            size += frame::AckFrequency::SIZE_BOUND;
+        }
+        let is_multipath_negotiated = self.is_multipath_negotiated();
+        let receive_timestamps_exponent = self.receive_timestamps_exponent();
+        let mut encoded = Vec::new();
+        for (pns_path_id, pns) in space
+            .number_spaces
+            .iter()
+            .filter(|(_, pns)| !pns.pending_acks.ranges().is_empty())
+        {
+            if let Some(frame) = Self::ack_frame(
+                now,
+                self.receiving_ecn,
+                *pns_path_id,
+                SpaceId::Data,
+                pns,
+                is_multipath_negotiated,
+                receive_timestamps_exponent,
+            ) {
+                encoded.clear();
+                crate::coding::Encodable::encode(&frame, &mut encoded);
+                size += encoded.len();
+            }
+        }
+        size
     }
 
     fn close_common(&mut self) {
