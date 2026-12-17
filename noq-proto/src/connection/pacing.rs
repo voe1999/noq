@@ -164,8 +164,9 @@ impl Pacer {
     /// controller dictates an explicit `pacing_rate` in bytes/sec.
     ///
     /// Credit accumulates in `tokens` at `pacing_rate` for the time elapsed since the last
-    /// refill, bounded by a burst budget derived from that same rate. If the credit on hand
-    /// is short, the returned delay indicates when the shortfall will have been earned.
+    /// refill, bounded by the controller's send quantum or, if it reports none, by a burst
+    /// budget derived from that same rate. If the credit on hand is short, the returned delay
+    /// indicates when the shortfall will have been earned.
     fn delay_at_rate(
         &mut self,
         pacing_rate: u64,
@@ -183,13 +184,11 @@ impl Pacer {
         }
         .max(1);
 
-        // A controller that reports a send quantum bounds the burst the bucket may save up to
-        // it, never below one MTU, so the bucket can still release a full datagram.
+        // A controller that reports a send quantum sets the burst the bucket may save up to it,
+        // above or below the rate-derived capacity, but never below one MTU, so the bucket can
+        // still release a full datagram.
         let capacity = match send_quantum {
-            Some(send_quantum) => Ord::min(
-                rate_capacity(rate, mtu),
-                Ord::max(send_quantum, u64::from(mtu)),
-            ),
+            Some(send_quantum) => Ord::max(send_quantum, u64::from(mtu)),
             None => rate_capacity(rate, mtu),
         };
         if capacity != self.capacity {
@@ -529,23 +528,54 @@ mod tests {
     }
 
     #[test]
-    fn send_quantum_above_the_rate_capacity_leaves_the_capacity_unchanged() {
+    fn send_quantum_above_the_rate_capacity_raises_the_capacity_to_it() {
         let mtu = 1500;
         let rtt = Duration::from_millis(50);
         let window = 2_000_000;
         let start = Instant::now();
-        let capacity = rate_capacity(TEST_PACING_RATE, mtu);
-        let metrics = paced_metrics(window, TEST_PACING_RATE, 10 * capacity);
+        let send_quantum = 10 * rate_capacity(TEST_PACING_RATE, mtu);
+        let metrics = paced_metrics(window, TEST_PACING_RATE, send_quantum);
         let mut pacer = Pacer::new(rtt, window, mtu, None, start);
 
         let later = start + Duration::from_secs(1);
         let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, later, &metrics)
             .expect("pacer must block once the burst budget is spent");
 
+        assert_eq!(pacer.capacity, send_quantum);
         assert!(
-            burst <= capacity && burst + u64::from(mtu) > capacity,
-            "released {burst} bytes at once, expected the {capacity} byte rate-derived capacity"
+            burst <= send_quantum && burst + u64::from(mtu) > send_quantum,
+            "released {burst} bytes at once, expected the {send_quantum} byte send quantum"
         );
+    }
+
+    #[test]
+    fn send_quantum_sets_a_burst_above_one_mtu_at_a_rate_whose_capacity_is_one_mtu() {
+        /// 1 Mbit/s in bytes/sec: 10 ms of it is under one MTU, so the rate-derived capacity
+        /// is a single datagram.
+        const RATE: u64 = 125_000;
+
+        let mtu = 1500;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        let start = Instant::now();
+        // One MTU plus 2 ms worth of the rate.
+        let send_quantum = u64::from(mtu) + RATE * 2 / 1000;
+        let metrics = paced_metrics(window, RATE, send_quantum);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+        assert_eq!(rate_capacity(RATE, mtu), u64::from(mtu));
+
+        pacer.delay(rtt, u64::from(mtu), mtu, start, &metrics);
+        assert_eq!(pacer.capacity, send_quantum);
+
+        // An idle second fills the bucket to the quantum: one full datagram leaves, and the
+        // 250 bytes left over release a small packet without waiting.
+        let later = start + Duration::from_secs(1);
+        assert_eq!(pacer.delay(rtt, u64::from(mtu), mtu, later, &metrics), None);
+        pacer.on_transmit(mtu);
+        assert_eq!(pacer.tokens, send_quantum - u64::from(mtu));
+        assert_eq!(pacer.delay(rtt, 250, mtu, later, &metrics), None);
+        pacer.on_transmit(250);
+        assert!(pacer.delay(rtt, 1, mtu, later, &metrics).is_some());
     }
 
     #[test]
