@@ -95,7 +95,13 @@ impl Pacer {
         // A controller that computes its own sending rate drives the bucket directly; the
         // window- and RTT-derived refill below is used only when no rate is reported.
         if let Some(pacing_rate) = controller_metrics.pacing_rate {
-            return self.delay_at_rate(pacing_rate, bytes_to_send, mtu, now);
+            return self.delay_at_rate(
+                pacing_rate,
+                controller_metrics.send_quantum,
+                bytes_to_send,
+                mtu,
+                now,
+            );
         }
 
         let window = rate_limited_window(smoothed_rtt, window, self.max_bytes_per_second);
@@ -163,6 +169,7 @@ impl Pacer {
     fn delay_at_rate(
         &mut self,
         pacing_rate: u64,
+        send_quantum: Option<u64>,
         bytes_to_send: u64,
         mtu: u16,
         now: Instant,
@@ -176,7 +183,15 @@ impl Pacer {
         }
         .max(1);
 
-        let capacity = rate_capacity(rate, mtu);
+        // A controller that reports a send quantum bounds the burst the bucket may save up to
+        // it, never below one MTU, so the bucket can still release a full datagram.
+        let capacity = match send_quantum {
+            Some(send_quantum) => Ord::min(
+                rate_capacity(rate, mtu),
+                Ord::max(send_quantum, u64::from(mtu)),
+            ),
+            None => rate_capacity(rate, mtu),
+        };
         if capacity != self.capacity {
             self.capacity = capacity;
             // here we cap the number of bytes sent at once during a burst
@@ -305,6 +320,16 @@ mod tests {
             congestion_window,
             pacing_rate: Some(pacing_rate),
             send_quantum: Some(send_quantum),
+            ..Default::default()
+        }
+    }
+
+    /// Metrics from a controller that reports a pacing rate but leaves the burst to the
+    /// pacer's rate-derived capacity.
+    fn rate_paced_metrics(congestion_window: u64, pacing_rate: u64) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window,
+            pacing_rate: Some(pacing_rate),
             ..Default::default()
         }
     }
@@ -440,6 +465,86 @@ mod tests {
         assert!(
             sent + slack >= expected,
             "emitted {sent} bytes in {SECONDS}s, underrunning pacing_rate {expected}"
+        );
+    }
+
+    #[test]
+    fn send_quantum_bounds_the_burst_the_pacer_releases_at_once() {
+        let mtu = 1500;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        let start = Instant::now();
+        let send_quantum = 2 * u64::from(mtu);
+        let metrics = paced_metrics(window, TEST_PACING_RATE, send_quantum);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        // An idle second lets an unbounded bucket fill to its full rate-derived capacity.
+        let later = start + Duration::from_secs(1);
+        let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, later, &metrics)
+            .expect("pacer must block once the burst budget is spent");
+
+        assert!(
+            burst <= send_quantum,
+            "released {burst} bytes at once, above the {send_quantum} byte send quantum"
+        );
+        assert!(
+            rate_capacity(TEST_PACING_RATE, mtu) > send_quantum,
+            "the rate-derived capacity must exceed the quantum for this test to mean anything"
+        );
+    }
+
+    #[test]
+    fn send_quantum_below_one_mtu_still_releases_whole_datagrams_at_the_pacing_rate() {
+        const SECONDS: u64 = 1;
+
+        let mtu = 1500;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        let start = Instant::now();
+        let metrics = paced_metrics(window, TEST_PACING_RATE, 1);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, start, &metrics)
+            .expect("pacer must block once the burst budget is spent");
+        assert_eq!(
+            burst,
+            u64::from(mtu),
+            "the bucket must still hold one datagram"
+        );
+
+        let sent = bytes_sent_over(
+            &mut pacer,
+            rtt,
+            mtu,
+            start,
+            Duration::from_secs(SECONDS),
+            &metrics,
+        );
+        let expected = TEST_PACING_RATE * SECONDS;
+        let slack = expected / 20;
+        assert!(
+            sent + slack >= expected && sent <= expected + slack,
+            "emitted {sent} bytes in {SECONDS}s against a {expected} byte pacing rate"
+        );
+    }
+
+    #[test]
+    fn send_quantum_above_the_rate_capacity_leaves_the_capacity_unchanged() {
+        let mtu = 1500;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        let start = Instant::now();
+        let capacity = rate_capacity(TEST_PACING_RATE, mtu);
+        let metrics = paced_metrics(window, TEST_PACING_RATE, 10 * capacity);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        let later = start + Duration::from_secs(1);
+        let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, later, &metrics)
+            .expect("pacer must block once the burst budget is spent");
+
+        assert!(
+            burst <= capacity && burst + u64::from(mtu) > capacity,
+            "released {burst} bytes at once, expected the {capacity} byte rate-derived capacity"
         );
     }
 
@@ -660,7 +765,7 @@ mod tests {
         let now = Instant::now();
         // A window twice the one the pacer was built with must not disturb a budget the
         // controller's rate determines.
-        let metrics = paced_metrics(window * 2, TEST_PACING_RATE, 2 * u64::from(mtu));
+        let metrics = rate_paced_metrics(window * 2, TEST_PACING_RATE);
         let mut pacer = Pacer::new(rtt, window, mtu, None, now);
 
         pacer.delay(rtt, u64::from(mtu), mtu, now, &metrics);
@@ -700,7 +805,7 @@ mod tests {
         let mtu = 1500;
         let rtt = Duration::from_millis(50);
         let now = Instant::now();
-        let metrics = paced_metrics(window, TEST_PACING_RATE, 2 * u64::from(mtu));
+        let metrics = rate_paced_metrics(window, TEST_PACING_RATE);
         let mut pacer = Pacer::new(rtt, window, mtu, None, now);
 
         let (_, burst) = burst_until_blocked(&mut pacer, rtt, mtu, now, &metrics)
@@ -726,9 +831,8 @@ mod tests {
         let mtu = 1500;
         let rtt = Duration::from_millis(50);
         let now = Instant::now();
-        let quantum = 2 * u64::from(mtu);
-        let fast = paced_metrics(window, TEST_PACING_RATE, quantum);
-        let slow = paced_metrics(window, TEST_PACING_RATE / 10, quantum);
+        let fast = rate_paced_metrics(window, TEST_PACING_RATE);
+        let slow = rate_paced_metrics(window, TEST_PACING_RATE / 10);
         let mut pacer = Pacer::new(rtt, window, mtu, None, now);
 
         // Earn credit at the high rate, as during a ProbeBW_UP phase...
@@ -763,7 +867,7 @@ mod tests {
             u64::from(mtu),
             mtu,
             now,
-            &paced_metrics(window, TEST_PACING_RATE, 2 * u64::from(mtu)),
+            &rate_paced_metrics(window, TEST_PACING_RATE),
         );
         assert_eq!(pacer.capacity, rate_capacity(TEST_PACING_RATE, mtu));
 
