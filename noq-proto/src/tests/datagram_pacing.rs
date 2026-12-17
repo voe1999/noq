@@ -130,6 +130,32 @@ fn a_small_datagram_leaves_once_the_pacer_has_its_size() {
 }
 
 #[test]
+fn a_small_datagram_short_of_tokens_wakes_the_connection_once_the_pacer_has_its_size() {
+    let _guard = subscribe();
+    let (mut pair, blocked_at) = backlogged_pair(u64::MAX / 2);
+    let empty = pair.datagrams(Client).send_buffer_space();
+
+    // Right after the pacer was emptied it holds less than the 50 byte datagram's packet.
+    queue_a_50_byte_datagram(&mut pair);
+    assert!(poll_one_datagram(&mut pair, blocked_at).is_none());
+
+    // The connection asks to be woken once the datagram's packet is paid for, well before a
+    // full segment (about 11.6 ms at this rate) is.
+    let wake_at = pair
+        .conn_mut(Client)
+        .poll_timeout()
+        .expect("the pacer must arm a timer");
+    assert!(
+        wake_at <= blocked_at + Duration::from_millis(2),
+        "woken {:?} after the pacer was emptied",
+        wake_at.saturating_duration_since(blocked_at)
+    );
+    let transmit = poll_one_datagram(&mut pair, wake_at).expect("the datagram must leave");
+    assert!(transmit.size <= 250, "{} byte packet", transmit.size);
+    assert_eq!(pair.datagrams(Client).send_buffer_space(), empty);
+}
+
+#[test]
 fn a_small_datagram_does_not_bypass_the_congestion_window() {
     let _guard = subscribe();
     // Room for one full segment in flight, and not for a second one.

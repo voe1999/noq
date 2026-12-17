@@ -2090,7 +2090,15 @@ impl Connection {
             return None;
         }
         match self.path_data_mut(path_id).pacing_delay(size as u64, now) {
-            Some(_) => None,
+            Some(delay) => {
+                // Wake up once the pacer can release the datagram, not a full segment.
+                self.timers.set(
+                    Timer::PerPath(path_id, PathTimer::Pacing),
+                    now + delay,
+                    self.qlog.with_time(now),
+                );
+                None
+            }
             None => Some(size),
         }
     }
