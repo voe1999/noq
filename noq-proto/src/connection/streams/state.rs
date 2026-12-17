@@ -764,7 +764,6 @@ impl StreamsState {
         Ok(())
     }
 
-    /// Returns the maximum amount of data this is allowed to be written on the connection
     /// Total quantity of outgoing data written by the application but never sent
     pub(crate) fn unsent_data(&self) -> u64 {
         self.unsent_data
@@ -780,6 +779,7 @@ impl StreamsState {
             .sum()
     }
 
+    /// Returns the maximum amount of data this is allowed to be written on the connection
     pub(crate) fn write_limit(&self) -> u64 {
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `unacked_data`
