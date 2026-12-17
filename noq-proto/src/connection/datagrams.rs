@@ -320,6 +320,11 @@ impl DatagramBuffer {
             .saturating_add(self.queue.len() * size_of::<Datagram>())
     }
 
+    /// Size of the frame carrying the first queued datagram, if any
+    pub(super) fn front_size(&self) -> Option<usize> {
+        self.queue.front().map(|x| x.size(true))
+    }
+
     pub(super) fn can_send_1rtt(&self, max_size: usize) -> bool {
         self.queue.front().is_some_and(|x| x.size(true) <= max_size)
     }

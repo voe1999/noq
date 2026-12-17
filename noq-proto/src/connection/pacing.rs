@@ -294,6 +294,8 @@ const MAX_BURST_SIZE: u64 = 256;
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
 
     /// 100 Mbit/s in bytes/sec, the rate used by the controller-paced tests.
@@ -576,6 +578,67 @@ mod tests {
         assert_eq!(pacer.delay(rtt, 250, mtu, later, &metrics), None);
         pacer.on_transmit(250);
         assert!(pacer.delay(rtt, 1, mtu, later, &metrics).is_some());
+    }
+
+    #[test]
+    fn small_packets_asked_for_at_their_own_size_never_exceed_the_bound() {
+        /// 1 Mbit/s in bytes/sec.
+        const RATE: u64 = 125_000;
+        /// A datagram of 50 bytes plus a 1-RTT packet's overhead.
+        const SMALL: u16 = 90;
+
+        let mtu = 1200;
+        let rtt = Duration::from_millis(50);
+        let window = 2_000_000;
+        let start = Instant::now();
+        let send_quantum = u64::from(mtu) + RATE * 2 / 1000;
+        let metrics = paced_metrics(window, RATE, send_quantum);
+        let mut pacer = Pacer::new(rtt, window, mtu, None, start);
+
+        // A backlogged sender that also has a small packet queued every 7th poll, sent the way
+        // `poll_transmit` does: a full segment if the pacer allows it, else the small packet
+        // at its own size if the pacer allows that.
+        let mut sends = Vec::new();
+        let mut at = start;
+        for poll in 0..20_000u32 {
+            let small_queued = poll % 7 == 0;
+            let Some(delay) = pacer.delay(rtt, u64::from(mtu), mtu, at, &metrics) else {
+                sends.push((at, u64::from(mtu)));
+                pacer.on_transmit(mtu);
+                continue;
+            };
+            if small_queued
+                && pacer
+                    .delay(rtt, u64::from(SMALL), mtu, at, &metrics)
+                    .is_none()
+            {
+                sends.push((at, u64::from(SMALL)));
+                pacer.on_transmit(SMALL);
+                continue;
+            }
+            at += Ord::min(delay, Duration::from_micros(300));
+        }
+        assert!(sends.iter().any(|&(_, len)| len == u64::from(SMALL)));
+
+        // Bytes released in any interval never exceed the capacity plus what the rate earns
+        // over it.
+        let capacity = pacer.capacity;
+        assert_eq!(capacity, send_quantum);
+        let mut released_before = Vec::with_capacity(sends.len() + 1);
+        released_before.push(0);
+        for &(_, len) in &sends {
+            released_before.push(released_before.last().unwrap() + len);
+        }
+        for i in 0..sends.len() {
+            for j in i..sends.len() {
+                let released = released_before[j + 1] - released_before[i];
+                let earned = (RATE as f64 * (sends[j].0 - sends[i].0).as_secs_f64()) as u64;
+                assert!(
+                    released <= capacity + earned,
+                    "released {released} bytes between sends {i} and {j}, over {capacity} + {earned}"
+                );
+            }
+        }
     }
 
     #[test]

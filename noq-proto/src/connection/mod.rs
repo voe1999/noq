@@ -1578,9 +1578,23 @@ impl Connection {
             // We want to send on this space, check congestion control if we can. But only
             // if we will need to start a new datagram. If we are coalescing into an already
             // started datagram we do not need to check congestion control again.
+            let mut datagram_size = None;
             if transmit.datagram_remaining_mut() == 0 {
-                let path_blocked =
+                let mut path_blocked =
                     self.path_congestion_check(space_id, path_id, transmit, &can_send, now);
+                if path_blocked == PathBlocked::Pacing {
+                    datagram_size = self.paced_datagram_size(
+                        space_id,
+                        path_id,
+                        transmit,
+                        scheduling_info,
+                        &can_send,
+                        now,
+                    );
+                    if datagram_size.is_some() {
+                        path_blocked = PathBlocked::No;
+                    }
+                }
                 if path_blocked != PathBlocked::No {
                     // Previous iterations of this loop may have built packets already.
                     return match last_packet_number {
@@ -1625,6 +1639,8 @@ impl Connection {
                         usize::from(INITIAL_MTU),
                         transmit.segment_size(),
                     ));
+                } else if let Some(datagram_size) = datagram_size {
+                    transmit.start_new_datagram_with_size(datagram_size);
                 } else {
                     transmit.start_new_datagram();
                 }
@@ -1867,6 +1883,14 @@ impl Connection {
                 }
 
                 transmit.finish_datagram();
+
+                // The pacer only had the tokens for this short datagram, and a short first
+                // datagram would shrink the segment size of the rest of the batch.
+                if datagram_size.is_some()
+                    && let Some(last_packet_number) = last_packet_number
+                {
+                    return PollPathSpaceStatus::Send { last_packet_number };
+                }
             }
         }
     }
@@ -2028,6 +2052,47 @@ impl Connection {
         }
 
         PathBlocked::No
+    }
+
+    /// Size of a datagram carrying just the first queued application datagram, if it may be
+    /// sent while the pacer holds back a full segment
+    ///
+    /// Only a datagram that starts a transmit in the 1-RTT data space qualifies, and only when
+    /// its packet needs no padding. The pacer is asked about this size instead of the segment
+    /// size and charges the packet's actual size once it is sent, as for any other packet.
+    fn paced_datagram_size(
+        &mut self,
+        space_id: SpaceId,
+        path_id: PathId,
+        transmit: &TransmitBuf<'_>,
+        scheduling_info: &PathSchedulingInfo,
+        can_send: &SendableFrames,
+        now: Instant,
+    ) -> Option<usize> {
+        if space_id != SpaceId::Data
+            || !self.crypto_state.has_keys(EncryptionLevel::OneRtt)
+            || transmit.num_datagrams() != 0
+            || self.spaces[space_id].for_path(path_id).loss_probes > 0
+            || can_send.close
+            || can_send.probing_frames
+            || self.config.pad_to_mtu
+            || scheduling_info.is_abandoned
+            || !scheduling_info.can_send_data
+            || !scheduling_info.status_allows_data
+        {
+            return None;
+        }
+        let pn = self.spaces[space_id].for_path(path_id).peek_tx_number();
+        // A packet needs a few bytes of payload for header protection to sample it.
+        let size = self.predict_1rtt_overhead(pn, path_id)
+            + cmp::max(self.datagrams.outgoing.front_size()?, 4);
+        if size >= transmit.segment_size() {
+            return None;
+        }
+        match self.path_data_mut(path_id).pacing_delay(size as u64, now) {
+            Some(_) => None,
+            None => Some(size),
+        }
     }
 
     /// Send PATH_CHALLENGE for a previous path if necessary
