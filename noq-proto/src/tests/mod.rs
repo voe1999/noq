@@ -60,6 +60,7 @@ mod proptests;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod random_interaction;
 mod receive_timestamps;
+mod stream_backlog;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]

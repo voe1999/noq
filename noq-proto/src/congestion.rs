@@ -135,6 +135,22 @@ pub trait Controller: Send + Sync + core::fmt::Debug {
     ) {
     }
 
+    /// Stream data written by the application but never sent may have changed
+    ///
+    /// `unsent_stream_bytes` is the connection-wide total of stream bytes written by the
+    /// application and not yet sent even once. It excludes retransmissions of data already sent,
+    /// application datagrams and control frames. Stream data sent in 0-RTT packets counts as
+    /// unsent again after a Retry.
+    ///
+    /// It is reported to the controllers of all paths after every write to and reset of a send
+    /// stream and after every transmit that sent packets, so once a write, a reset or
+    /// [`Connection::poll_transmit`] returns, the value most recently reported is the exact total.
+    /// The same value may be reported more than once.
+    ///
+    /// [`Connection::poll_transmit`]: crate::Connection::poll_transmit
+    #[allow(unused_variables)]
+    fn on_stream_backlog(&mut self, unsent_stream_bytes: u64) {}
+
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 

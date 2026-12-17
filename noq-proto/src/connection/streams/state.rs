@@ -120,6 +120,8 @@ pub struct StreamsState {
     data_recvd: u64,
     /// Total quantity of unacknowledged outgoing data
     pub(super) unacked_data: u64,
+    /// Total quantity of outgoing data written by the application but never sent
+    pub(super) unsent_data: u64,
     /// Configured upper bound for `unacked_data`.
     ///
     /// Note this may be less than `unacked_data` if the user has set a new value.
@@ -184,6 +186,7 @@ impl StreamsState {
             data_sent: 0,
             data_recvd: 0,
             unacked_data: 0,
+            unsent_data: 0,
             send_window,
             stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
@@ -245,6 +248,7 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
+        self.unsent_data = 0;
         self.connection_blocked.clear();
     }
 
@@ -576,7 +580,9 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
+            let unsent_data = stream.pending.unsent_data();
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            self.unsent_data -= unsent_data - stream.pending.unsent_data();
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -682,7 +688,9 @@ impl StreamsState {
                         stream.affinity,
                     );
                 }
+                self.unsent_data -= stream.pending.unsent_data();
                 stream.pending.retransmit_all_for_0rtt();
+                self.unsent_data += stream.pending.unsent_data();
             }
         }
     }
@@ -757,6 +765,21 @@ impl StreamsState {
     }
 
     /// Returns the maximum amount of data this is allowed to be written on the connection
+    /// Total quantity of outgoing data written by the application but never sent
+    pub(crate) fn unsent_data(&self) -> u64 {
+        self.unsent_data
+    }
+
+    /// Sums the never sent data of every send stream, to check [`Self::unsent_data`] against
+    #[cfg(test)]
+    pub(crate) fn unsent_data_of_every_stream(&self) -> u64 {
+        self.send
+            .values()
+            .flatten()
+            .map(|stream| stream.pending.unsent_data())
+            .sum()
+    }
+
     pub(crate) fn write_limit(&self) -> u64 {
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `unacked_data`
@@ -1429,6 +1452,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
 
         let error_code = 0u32.into();
@@ -1492,6 +1516,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         mid.write(b"mid").unwrap();
 
@@ -1500,6 +1525,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         low.set_priority(-1).unwrap();
         low.write(b"low").unwrap();
@@ -1509,6 +1535,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         high.set_priority(1).unwrap();
         high.write(b"high").unwrap();
@@ -1578,6 +1605,7 @@ mod tests {
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
+                paths: None,
             }
             .write(&[0; 200])
             .unwrap();
@@ -1592,6 +1620,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         }
         .set_affinity(crate::StreamAffinity::Block)
         .unwrap();
@@ -1606,6 +1635,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         }
         .set_affinity(crate::StreamAffinity::Any)
         .unwrap();
@@ -1640,6 +1670,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         assert_eq!(mid.write(b"mid").unwrap(), 3);
         assert_eq!(server.pending.len(), 1);
@@ -1649,6 +1680,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         high.set_priority(1).unwrap();
         assert_eq!(high.write(&[0; 200]).unwrap(), 200);
@@ -1662,6 +1694,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         high.set_priority(-1).unwrap();
 
@@ -1712,6 +1745,7 @@ mod tests {
                     state: &mut server,
                     pending: &mut pending,
                     conn_state: &state,
+                    paths: None,
                 };
 
                 // Verify the stream's default incremental value before and after setting it
@@ -1729,6 +1763,7 @@ mod tests {
                     state: &mut server,
                     pending: &mut pending,
                     conn_state: &state,
+                    paths: None,
                 };
 
                 // Allocate the stream using the default
@@ -1745,6 +1780,7 @@ mod tests {
                     state: &mut server,
                     pending: &mut pending,
                     conn_state: &state,
+                    paths: None,
                 };
 
                 if let Some(i) = incremental {
@@ -1821,6 +1857,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_a.set_priority(0).unwrap();
         stream_a.set_incremental(true).unwrap();
@@ -1831,6 +1868,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_b.set_priority(0).unwrap();
         stream_b.set_incremental(true).unwrap();
@@ -1841,6 +1879,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_d.set_priority(0).unwrap();
         stream_d.set_incremental(false).unwrap();
@@ -1852,6 +1891,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_c.set_priority(0).unwrap();
         stream_c.set_incremental(false).unwrap();
@@ -1862,6 +1902,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         // Mark stream e as non-incremental with the highest priority
         stream_e.set_priority(i32::MAX).unwrap();
@@ -1873,6 +1914,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_f.set_priority(i32::MAX).unwrap();
         stream_f.set_incremental(true).unwrap();
@@ -1883,6 +1925,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_g.set_priority(i32::MIN).unwrap();
         stream_g.set_incremental(true).unwrap();
@@ -1941,6 +1984,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_a.set_incremental(false).unwrap();
         stream_a.write(&[b'a'; 100]).unwrap();
@@ -1950,6 +1994,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_b.set_incremental(false).unwrap();
         stream_b.write(&[b'b'; 100]).unwrap();
@@ -1967,6 +2012,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream_c.set_priority(1).unwrap();
         stream_c.set_incremental(false).unwrap();
@@ -2041,6 +2087,7 @@ mod tests {
             state: &mut server,
             pending: &mut pending,
             conn_state: &state,
+            paths: None,
         };
         stream.write(b"hello").unwrap();
         stream.reset(0u32.into()).unwrap();
@@ -2073,6 +2120,7 @@ mod tests {
                 state: &mut server,
                 pending: &mut pending,
                 conn_state: &state,
+                paths: None,
             };
             let _ = stream.write_chunks(&mut &mut [Bytes::from_owner(window.clone())][..]);
             stream.reset(0u32.into()).unwrap();
@@ -2080,6 +2128,107 @@ mod tests {
 
         let windows_held = alloc::sync::Arc::strong_count(&window) - 1;
         assert!(windows_held <= 1, "{windows_held} send windows held");
+    }
+
+    #[test]
+    fn unsent_data_counts_written_bytes_never_sent() {
+        let mut server = make(Side::Server);
+        server.set_params(&TransportParameters {
+            initial_max_streams_uni: 3u32.into(),
+            initial_max_data: VarInt::MAX,
+            initial_max_stream_data_uni: VarInt::MAX,
+            ..TransportParameters::default()
+        });
+        let (mut pending, state) = (Retransmits::default(), ConnState::established());
+        let open = |server: &mut StreamsState| {
+            Streams {
+                state: server,
+                conn_state: &state,
+            }
+            .open(Dir::Uni)
+            .unwrap()
+        };
+        let (a, b, c) = (open(&mut server), open(&mut server), open(&mut server));
+        let mut write = |server: &mut StreamsState, id, len| {
+            SendStream {
+                id,
+                state: server,
+                pending: &mut pending,
+                conn_state: &state,
+                paths: None,
+            }
+            .write(&vec![0; len])
+            .unwrap();
+        };
+        #[track_caller]
+        fn assert_unsent(server: &StreamsState, expected: u64) {
+            assert_eq!(server.unsent_data(), expected);
+            assert_eq!(server.unsent_data_of_every_stream(), expected);
+        }
+
+        write(&mut server, a, 3000);
+        write(&mut server, b, 2000);
+        write(&mut server, c, 1000);
+        assert_unsent(&server, 6000);
+
+        // A partial send counts only the stream bytes the packet carried.
+        let sent = server.write_frames_for_test(1000);
+        let carried: u64 = sent.iter().map(|f| f.offsets.end - f.offsets.start).sum();
+        assert!(carried > 0 && carried < 1000);
+        assert_unsent(&server, 6000 - carried);
+
+        // A retransmission of data sent once is not unsent data.
+        for frame in sent {
+            server.retransmit(frame);
+        }
+        assert_unsent(&server, 6000 - carried);
+
+        // STOP_SENDING alone discards nothing; the reset that answers it does.
+        let error_code = 0u32.into();
+        server.received_stop_sending(b, error_code);
+        assert_unsent(&server, 6000 - carried);
+        SendStream {
+            id: b,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+            paths: None,
+        }
+        .reset(error_code)
+        .unwrap();
+        assert_unsent(&server, 6000 - carried - 2000);
+
+        // Finishing discards nothing.
+        SendStream {
+            id: c,
+            state: &mut server,
+            pending: &mut pending,
+            conn_state: &state,
+            paths: None,
+        }
+        .finish()
+        .unwrap();
+        assert_unsent(&server, 6000 - carried - 2000);
+
+        // Each packet takes off exactly the new bytes it carries, and none of the resent ones.
+        let mut resent = 0;
+        loop {
+            let unsent = server.unsent_data();
+            let frames = server.write_frames_for_test(1000);
+            if frames.is_empty() {
+                break;
+            }
+            let (old, new): (Vec<_>, Vec<_>) = frames
+                .iter()
+                .partition(|f| f.id == a && f.offsets.end <= carried);
+            let len = |frames: Vec<&frame::StreamMeta>| -> u64 {
+                frames.iter().map(|f| f.offsets.end - f.offsets.start).sum()
+            };
+            resent += len(old);
+            assert_unsent(&server, unsent - len(new));
+        }
+        assert_eq!(resent, carried);
+        assert_unsent(&server, 0);
     }
 
     #[test]
@@ -2538,6 +2687,7 @@ mod tests {
             state: &mut server,
             pending: &mut retransmits,
             conn_state: &conn_state,
+            paths: None,
         };
 
         // Check that the stream accepts `initial_send_window` bytes
@@ -2613,6 +2763,7 @@ mod tests {
             state: &mut server,
             pending: &mut retransmits,
             conn_state: &conn_state,
+            paths: None,
         };
 
         let initial_send_len = initial_send_window as usize;

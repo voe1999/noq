@@ -1,13 +1,13 @@
-use alloc::collections::BinaryHeap;
+use alloc::collections::{BTreeMap, BinaryHeap};
+use core::cmp::Ordering;
 use core::ops::{Deref, DerefMut};
 use std::io;
-use core::cmp::Ordering;
 
 use bytes::Bytes;
 use thiserror::Error;
 use tracing::trace;
 
-use super::spaces::Retransmits;
+use super::{PathState, report_stream_backlog, spaces::Retransmits};
 use crate::{
     Dir, IntMap, PathId, StreamId, StreamIdKey, VarInt,
     connection::{
@@ -234,6 +234,8 @@ pub struct SendStream<'a> {
     pub(super) state: &'a mut StreamsState,
     pub(super) pending: &'a mut Retransmits,
     pub(super) conn_state: &'a super::State,
+    /// The paths whose controllers are told about the stream backlog, if any
+    pub(super) paths: Option<&'a mut BTreeMap<PathId, PathState>>,
 }
 
 #[allow(clippy::needless_lifetimes)] // Needed for cfg(fuzzing)
@@ -250,6 +252,7 @@ impl<'a> SendStream<'a> {
             state,
             pending,
             conn_state,
+            paths: None,
         }
     }
 
@@ -310,6 +313,7 @@ impl<'a> SendStream<'a> {
         let written = stream.write(source, limit)?;
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
+        self.state.unsent_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
             self.state.pending.push_pending(
@@ -319,7 +323,14 @@ impl<'a> SendStream<'a> {
                 stream.affinity,
             );
         }
+        self.report_stream_backlog();
         Ok(written)
+    }
+
+    fn report_stream_backlog(&mut self) {
+        if let Some(paths) = self.paths.as_deref_mut() {
+            report_stream_backlog(paths, self.state.unsent_data);
+        }
     }
 
     /// Check if this stream was stopped, get the reason if it was
@@ -383,9 +394,11 @@ impl<'a> SendStream<'a> {
         // send. We leave flow control alone because the peer's responsible for issuing additional
         // credit based on the final offset communicated in the RESET_STREAM frame we send.
         self.state.unacked_data -= stream.pending.unacked();
+        self.state.unsent_data -= stream.pending.unsent_data();
         stream.reset();
         self.state.pending.remove(self.id);
         self.pending.reset_stream.push((self.id, error_code));
+        self.report_stream_backlog();
 
         // Don't reopen an already-closed stream we haven't forgotten yet
         Ok(())

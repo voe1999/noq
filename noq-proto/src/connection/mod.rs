@@ -488,6 +488,12 @@ impl Connection {
         matches!(self.state.as_type(), StateType::Draining)
     }
 
+    /// The never sent data of every send stream, summed stream by stream
+    #[cfg(test)]
+    pub(crate) fn unsent_stream_data_of_every_stream(&self) -> u64 {
+        self.streams.unsent_data_of_every_stream()
+    }
+
     /// Returns application-facing events
     ///
     /// Connections should be polled for events after:
@@ -545,6 +551,7 @@ impl Connection {
             state: &mut self.streams,
             pending: &mut self.spaces[SpaceId::Data].pending,
             conn_state: &self.state,
+            paths: Some(&mut self.paths),
         }
     }
 
@@ -1462,6 +1469,7 @@ impl Connection {
                     transmit.len() as u64,
                     last_packet_number,
                 );
+                report_stream_backlog(&mut self.paths, self.streams.unsent_data());
                 Some(self.build_transmit(path_id, transmit))
             }
             None => None,
@@ -4761,6 +4769,7 @@ impl Connection {
                     self.spaces[SpaceId::Data].pending |= info.retransmits;
                 }
                 self.streams.retransmit_all_for_0rtt();
+                report_stream_backlog(&mut self.paths, self.streams.unsent_data());
 
                 let token_len = packet.payload.len() - 16;
                 let ConnectionSide::Client { ref mut token, .. } = self.side else {
@@ -4821,6 +4830,7 @@ impl Connection {
                             debug!("0-RTT rejected");
                             self.crypto_state.accepted_0rtt = false;
                             self.streams.zero_rtt_rejected();
+                            report_stream_backlog(&mut self.paths, self.streams.unsent_data());
 
                             // Discard already-queued frames
                             self.spaces[SpaceId::Data].pending = Retransmits::default();
@@ -7749,6 +7759,15 @@ impl From<PathEvent> for Event {
 
 fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
+}
+
+/// Tells every path's controller how much stream data was written but never sent
+///
+/// The backlog is shared by all paths since stream data may be scheduled on any of them.
+fn report_stream_backlog(paths: &mut BTreeMap<PathId, PathState>, unsent_data: u64) {
+    for path in paths.values_mut() {
+        path.data.congestion.on_stream_backlog(unsent_data);
+    }
 }
 
 /// Prevents overflow and improves behavior in extreme circumstances.
